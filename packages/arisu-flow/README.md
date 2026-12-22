@@ -1,56 +1,58 @@
 # Arisu Flow
 
-**Local-first, zero-credit workflow automation engine (Python + YAML + MCP)** designed as a lightweight, self-owned alternative to Zapier — with native **Arisu Lens** (0-credit web/GitHub/YouTube/PDF extraction) and **Arisu Computer Use** integration.
+Local-first Python, YAML, and MCP workflow automation engine. Run declarative `.flow.yaml` pipelines locally, inside AI coding agents (Antigravity, Claude Code, Cursor, OpenCode), or on GitHub Actions schedules with zero per-task fees.
 
-## Why Arisu Flow?
+## Features
 
-- **Zero task fees & zero VPS cost:** Run one-off actions directly from Antigravity / Claude / Cursor via MCP, run 24/7 schedules on GitHub Actions (`arisu-flow run-due`), or run locally via CLI.
-- **Git-friendly YAML + Hybrid State:** Workflows live as readable `.flow.yaml` files; dedup state lives in atomic, Git-diffable `state.json`; structured execution history lives in zero-dep SQLite (`runs.db`).
-- **Safe by default:** Zero `eval()` in template interpolation, strict Pydantic v2 validation, `dry_run=True` default on mutating MCP tools, and automatic secret redaction (`***REDACTED***`) across all logs, SQLite traces, and tool outputs.
-- **BYOK (Bring Your Own Keys):** Uses standard environment variables (`TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASSWORD`, `NOTIFY_EMAIL_TO`, `NTFY_TOPIC`).
+- **No task fees or hosted server:** Run on-demand via MCP or CLI, schedule via GitHub Actions (`arisu-flow run-due`), or manage locally in the browser (`arisu-flow ui`).
+- **Readable YAML and local state:** Workflows live in `.flow.yaml`; deduplication state lives in atomic, Git-diffable `state.json`; run traces live in SQLite (`runs.db`).
+- **Safe defaults:** No `eval()` in template interpolation, Pydantic v2 schema validation, `dry_run=True` default on mutating MCP tools, and automatic secret redaction (`***REDACTED***`) in logs, SQLite traces, and tool outputs.
+- **Bring Your Own Keys (BYOK):** Uses standard `.env` keys (`TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, `SMTP_*`, `NOTIFY_EMAIL_TO`, `DISCORD_WEBHOOK_URL`, `NTFY_TOPIC`, `GEMINI_API_KEY`, `LLM_BASE_URL`).
 
 ## Quickstart
 
 ```bash
-# Install (standalone)
+# Install
 uv sync
 
-# Check local readiness (prints booleans only, never secret values)
+# Check runtime, Arisu Lens, MCP servers, and configured channels (booleans only)
 uv run arisu-flow doctor --json
 
-# Interactive CLI setup wizard or Local Web Studio (127.0.0.1 only)
+# Configure local ~/.arisu-flow/.env via CLI wizard or local Web UI (127.0.0.1 only)
 uv run arisu-flow init
 uv run arisu-flow ui
 
-# Validate & preview the bundled Web/Release Radar flow (0 credits)
+# Validate and dry-run the bundled release radar flow
 uv run arisu-flow validate examples/web_release_radar.flow.yaml
 uv run arisu-flow run examples/web_release_radar.flow.yaml --dry-run
 
-# Instant one-off dispatch (Zapier MCP style)
-uv run arisu-flow dispatch telegram --text "Hello from Arisu Flow" --dry-run
+# Send a one-off preview
+uv run arisu-flow dispatch telegram --text "Hello from arisu-flow" --dry-run
 ```
 
-## Built-in Connectors (v0.1)
+## Built-in Connectors (v0.2)
 
 | Namespace | Actions | Notes |
 | :--- | :--- | :--- |
-| `notify` | `notify.telegram`, `notify.email`, `notify.discord`, `notify.ntfy`, `notify.multi` | Zero-dep stdlib HTTP/SMTP + Arisu Moonlit Sapphire HTML email card |
-| `http` | `http.request` | Generic REST/Webhook caller (GET/POST/PUT/PATCH/DELETE, JSON parsing) |
-| `state` | `state.dedup`, `state.get`, `state.set` | Atomic Git-friendly JSON KV store for anti-duplicate alerts |
-| `arisu_lens` | `arisu_lens.scrape`, `arisu_lens.scrape_many`, `arisu_lens.map`, `arisu_lens.search` | 0-credit local reader via `arisu-cua` (`packages/arisu-cua` / optional extra) |
-| `format` | `format.radar_digest` | Deterministic title + outline + excerpt + link formatter (0 LLM API keys) |
+| `notify` | `notify.telegram`, `notify.email`, `notify.discord`, `notify.ntfy`, `notify.multi` | Stdlib HTTP/SMTP + Arisu Moonlit Sapphire HTML email card |
+| `http` | `http.request` | REST and webhook requests (GET/POST/PUT/PATCH/DELETE, JSON parsing) |
+| `state` | `state.dedup`, `state.get`, `state.set` | Atomic Git-friendly JSON store for deduplication |
+| `arisu_lens` | `arisu_lens.scrape`, `arisu_lens.scrape_many`, `arisu_lens.map`, `arisu_lens.search` | Local web/GitHub/YouTube/PDF reader via `arisu-cua` |
+| `format` | `format.radar_digest` | Deterministic title, outline, excerpt, and link digest (no LLM key needed) |
+| `llm` | `llm.complete` | Optional BYOK summary via Gemini REST or OpenAI-compatible APIs (Ollama, OpenRouter, OpenAI) |
+| `mcp` | `mcp.call` | Invoke tools on any local stdio MCP server (e.g., `arisu-cua`) |
 
 ## MCP Server (`arisu-flow`)
 
-Expose 6 focused tools to Antigravity, Claude Code, Cursor, or OpenCode:
-- `arisu_flow_list` — discover `.flow.yaml` files and last run status
-- `arisu_flow_validate` — check schema, template references, and required env keys
-- `arisu_flow_run` — execute a workflow (`dry_run=True` default)
-- `arisu_flow_dispatch` — instant Telegram / Email / Discord / ntfy / HTTP action (`dry_run=True` default)
-- `arisu_flow_runs` — inspect SQLite execution traces
-- `arisu_flow_doctor` — verify runtime and notification channel readiness
+Exposes 6 tools over stdio:
+- `arisu_flow_list`: discover `.flow.yaml` files and last run status
+- `arisu_flow_validate`: validate schema, step references, and referenced env keys
+- `arisu_flow_run`: run a workflow (`dry_run=True` by default)
+- `arisu_flow_dispatch`: one-off action for Telegram, Email, Discord, ntfy, multi, or HTTP (`dry_run=True` by default)
+- `arisu_flow_runs`: inspect SQLite run history and step traces
+- `arisu_flow_doctor`: check runtime, Arisu Lens, MCP servers, and channel booleans
 
-On Windows, install directly into Antigravity (WDAC-safe signed Python + `PYTHONPATH`):
+On Windows, install directly into Antigravity:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts/install_plugin.ps1
@@ -58,4 +60,4 @@ powershell -ExecutionPolicy Bypass -File scripts/install_plugin.ps1
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE).

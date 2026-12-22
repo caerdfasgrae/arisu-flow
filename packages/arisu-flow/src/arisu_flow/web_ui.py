@@ -204,7 +204,7 @@ def serve_ui(
         flows_dir=flows_dir,
     )
     url = f"http://{host}:{port}"
-    print(f"Arisu Flow Studio berjalan di {url} (khusus localhost, tekan Ctrl+C untuk berhenti)")
+    print(f"arisu-flow studio listening on {url} (localhost only, press Ctrl+C to stop)")
     if open_browser:
         webbrowser.open(url)
     uvicorn.run(app, host=host, port=port, log_level="warning")

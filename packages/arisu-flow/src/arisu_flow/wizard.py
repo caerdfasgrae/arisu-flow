@@ -1,4 +1,4 @@
-"""Interactive, transparent CLI setup wizard (`arisu-flow init`)."""
+"""Interactive CLI setup wizard (`arisu-flow init`)."""
 
 from __future__ import annotations
 
@@ -22,26 +22,25 @@ def run_interactive_init(
     secret_fn: Callable[[str], str] = getpass.getpass,
     print_fn: Callable[[str], None] = print,
 ) -> int:
-    """Run an interactive, user-controlled setup wizard for `~/.arisu-flow/.env`."""
+    """Run an interactive setup wizard for `~/.arisu-flow/.env`."""
     target = Path(env_path) if env_path else default_user_env_path()
     status = get_channel_config_status(target)
 
-    print_fn("============================================================")
-    print_fn("  Arisu Flow Setup Wizard (BYOK, Lokal, 100% Transparan)")
-    print_fn("============================================================")
-    print_fn(f"File konfigurasi target : {target}")
-    print_fn("Semua token/password disimpan lokal dan tidak pernah dikirim ke pihak ketiga.")
+    print_fn("arisu-flow init (local .env setup)")
+    print_fn("------------------------------------------------------------")
+    print_fn(f"Target file: {target}")
+    print_fn("Secrets stay local and are masked in every diff preview.")
     print_fn("")
-    print_fn("Status channel saat ini:")
+    print_fn("Current channels:")
     for ch_id, ch in status["channels"].items():
-        flag = "TERKONFIGURASI" if ch["configured"] else "belum diatur"
+        flag = "configured" if ch["configured"] else "not set"
         print_fn(f"  - {ch['label']} ({ch_id}): {flag}")
     print_fn("")
 
     updates: dict[str, str] = {}
     for _ch_id, schema in CHANNEL_SCHEMAS.items():
-        ans = input_fn(f"Atur channel {schema['label']} sekarang? [y/N]: ").strip().lower()
-        if ans not in ("y", "ya", "yes"):
+        ans = input_fn(f"Configure {schema['label']}? [y/N]: ").strip().lower()
+        if ans not in ("y", "yes"):
             continue
         print_fn(f"  {schema['description']}")
         for field in schema["fields"]:
@@ -49,13 +48,12 @@ def run_interactive_init(
             default_val = field.get("default", "")
             hint = field.get("hint", "")
             suffix = f" [default: {default_val}]" if default_val else ""
-            prompt = f"  {field['label']} ({key}){suffix}: "
             if hint:
-                print_fn(f"    Info: {hint}")
+                print_fn(f"    {hint}")
             if field.get("secret"):
-                val = secret_fn(f"  {field['label']} ({key}, tersembunyi, kosong=lewati): ").strip()
+                val = secret_fn(f"  {field['label']} ({key}, hidden, blank to skip): ").strip()
             else:
-                val = input_fn(prompt).strip()
+                val = input_fn(f"  {field['label']} ({key}){suffix}: ").strip()
                 if not val and default_val:
                     val = str(default_val)
             if val:
@@ -64,24 +62,24 @@ def run_interactive_init(
 
     preview = preview_env_update(target, updates)
     if preview["change_count"] == 0:
-        print_fn("Tidak ada perubahan yang perlu disimpan. Keluar dengan aman.")
+        print_fn("No changes to write. Exiting.")
         return 0
 
     print_fn("------------------------------------------------------------")
-    print_fn(f"Preview perubahan pada {target}:")
+    print_fn(f"Planned updates to {target}:")
     for ch in preview["changes"]:
         print_fn(f"  [{ch['action'].upper()}] {ch['key']} = {ch['preview_value']}")
     print_fn("------------------------------------------------------------")
 
-    confirm = input_fn("Simpan perubahan ke file .env tersebut? [y/N]: ").strip().lower()
-    if confirm not in ("y", "ya", "yes"):
-        print_fn("Dibatalkan oleh pengguna. Tidak ada file yang diubah.")
+    confirm = input_fn("Write these changes to .env? [y/N]: ").strip().lower()
+    if confirm not in ("y", "yes"):
+        print_fn("Cancelled. No files were modified.")
         return 0
 
     result = apply_env_update(target, updates)
-    print_fn(f"Tersimpan ({result['change_count']} perubahan) di: {result['env_path']}")
-    print_fn("Langkah berikutnya:")
-    print_fn("  1. Cek status  : arisu-flow doctor --json")
-    print_fn('  2. Uji preview : arisu-flow dispatch telegram --text "Halo" --dry-run')
-    print_fn("  3. Buka GUI    : arisu-flow ui")
+    print_fn(f"Saved {result['change_count']} change(s) to {result['env_path']}.")
+    print_fn("Next steps:")
+    print_fn("  1. Check status : arisu-flow doctor --json")
+    print_fn('  2. Dry-run send : arisu-flow dispatch telegram --text "Hello" --dry-run')
+    print_fn("  3. Open web UI  : arisu-flow ui")
     return 0

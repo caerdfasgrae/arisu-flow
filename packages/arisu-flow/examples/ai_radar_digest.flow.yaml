@@ -42,8 +42,8 @@ steps:
     with:
       optional: true
       fallback_text: "{{ steps.fallback_digest.output.text }}"
-      system: "Ringkas pembaruan teknis berikut menjadi maksimal 5 poin singkat dan jelas dalam Bahasa Indonesia. Sertakan URL sumber di akhir."
-      prompt: "Judul: {{ steps.scrape.output.title }}\nURL: {{ steps.scrape.output.url }}\n\nKonten:\n{{ steps.scrape.output.markdown | truncate(4000) }}"
+      system: "Summarize the technical update below into at most 5 clear, concrete bullet points in English. Include the source URL at the end."
+      prompt: "Title: {{ steps.scrape.output.title }}\nURL: {{ steps.scrape.output.url }}\n\nContent:\n{{ steps.scrape.output.markdown | truncate(4000) }}"
 
   - id: notify
     uses: notify.multi

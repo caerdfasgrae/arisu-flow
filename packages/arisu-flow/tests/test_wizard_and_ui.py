@@ -90,14 +90,18 @@ def test_web_ui_security_token_redaction_and_endpoints(tmp_path: Path) -> None:
     )
     client = TestClient(app)
 
-    # 1. HTML page serves cleanly and satisfies antislop hard gates
+    # 1. HTML page serves cleanly in English with Arisu Blue minimal UI & tooltip hooks
     resp_html = client.get("/")
     assert resp_html.status_code == 200
     html_text = resp_html.text
-    assert '<html lang="id"' in html_text
+    assert '<html lang="en"' in html_text
     assert token in html_text
-    assert "—" not in html_text  # R-02: zero em-dash
-    assert "user-scalable=no" not in html_text  # R-39
+    assert "—" not in html_text
+    assert "user-scalable=no" not in html_text
+    assert 'class="info-btn"' in html_text
+    assert 'id="tooltip-popover"' in html_text
+    assert "Siap Dipakai" not in html_text
+    assert "Pratinjau" not in html_text
 
     # 2. Mutating POST without token is rejected with 403
     denied = client.post("/api/env/preview", json={"updates": {"NTFY_TOPIC": "demo"}})

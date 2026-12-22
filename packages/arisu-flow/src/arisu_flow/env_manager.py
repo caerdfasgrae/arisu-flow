@@ -12,16 +12,20 @@ from arisu_flow.secrets import REDACTED, SecretStore, load_dotenv_file
 
 CHANNEL_SCHEMAS: dict[str, dict[str, Any]] = {
     "telegram": {
-        "label": "Telegram Bot",
-        "description": "Kirim pesan & digest otomatis lewat Bot API (tanpa biaya per task).",
+        "label": "Telegram",
+        "description": "Send alerts and digests through the Telegram Bot API.",
+        "info": (
+            "Uses the standard Telegram Bot API with automatic chunking for messages "
+            "over 3,900 characters."
+        ),
         "fields": [
             {
                 "key": "TELEGRAM_BOT_TOKEN",
-                "label": "Bot Token",
+                "label": "Bot token",
                 "secret": True,
                 "required": True,
                 "placeholder": "123456789:AA...",
-                "hint": "Dapatkan dari @BotFather di Telegram.",
+                "hint": "Created via @BotFather on Telegram.",
             },
             {
                 "key": "TELEGRAM_CHAT_ID",
@@ -29,63 +33,73 @@ CHANNEL_SCHEMAS: dict[str, dict[str, Any]] = {
                 "secret": False,
                 "required": True,
                 "placeholder": "123456789",
-                "hint": "ID chat pribadi atau grup tujuan.",
+                "hint": "Numeric user or group chat ID.",
+                "info": (
+                    "Send one message to your bot, then inspect the getUpdates API "
+                    "or ask @userinfobot for the numeric ID."
+                ),
             },
         ],
     },
     "email": {
-        "label": "Email SMTP (Arisu HTML Card)",
-        "description": (
-            "Kirim email teks dan kartu HTML Moonlit Sapphire lewat SMTP (mis. Gmail App Password)."
+        "label": "Email (SMTP)",
+        "description": "Send plain text and HTML cards over standard SMTP.",
+        "info": (
+            "Supports SSL (465) and STARTTLS (587). Each email includes plain text "
+            "and a responsive Moonlit Sapphire HTML card."
         ),
         "fields": [
             {
                 "key": "SMTP_HOST",
-                "label": "SMTP Host",
+                "label": "SMTP host",
                 "secret": False,
                 "required": False,
                 "default": "smtp.gmail.com",
                 "placeholder": "smtp.gmail.com",
-                "hint": "Default: smtp.gmail.com.",
+                "hint": "Defaults to smtp.gmail.com.",
             },
             {
                 "key": "SMTP_PORT",
-                "label": "SMTP Port",
+                "label": "SMTP port",
                 "secret": False,
                 "required": False,
                 "default": "465",
                 "placeholder": "465",
-                "hint": "465 (SSL) atau 587 (STARTTLS).",
+                "hint": "465 for SSL, 587 for STARTTLS.",
             },
             {
                 "key": "SMTP_USER",
-                "label": "SMTP User (Email Pengirim)",
+                "label": "Sender address",
                 "secret": False,
                 "required": True,
-                "placeholder": "email@example.com",
-                "hint": "Alamat email akun pengirim.",
+                "placeholder": "you@example.com",
+                "hint": "Email account used to authenticate.",
             },
             {
                 "key": "SMTP_PASSWORD",
-                "label": "SMTP Password / App Password",
+                "label": "App password",
                 "secret": True,
                 "required": True,
                 "placeholder": "xxxx xxxx xxxx xxxx",
-                "hint": "Untuk Gmail, gunakan 16-karakter App Password.",
+                "hint": "SMTP password or 16-character App Password.",
+                "info": (
+                    "For Gmail with 2-Step Verification, create a 16-character App Password "
+                    "under Google Account Security instead of using your account password."
+                ),
             },
             {
                 "key": "NOTIFY_EMAIL_TO",
-                "label": "Email Penerima",
+                "label": "Recipient",
                 "secret": False,
                 "required": False,
                 "placeholder": "recipient@example.com",
-                "hint": "Kosongkan jika sama dengan SMTP User.",
+                "hint": "Defaults to the sender address if left blank.",
             },
         ],
     },
     "discord": {
-        "label": "Discord Webhook",
-        "description": "Kirim notifikasi cepat ke channel server Discord.",
+        "label": "Discord",
+        "description": "Post messages to a Discord channel via webhook.",
         "fields": [
             {
                 "key": "DISCORD_WEBHOOK_URL",
@@ -93,73 +107,80 @@ CHANNEL_SCHEMAS: dict[str, dict[str, Any]] = {
                 "secret": True,
                 "required": True,
                 "placeholder": "https://discord.com/api/webhooks/...",
-                "hint": "Buat di Channel Settings > Integrations > Webhooks.",
+                "hint": "Channel Settings > Integrations > Webhooks.",
             },
         ],
     },
     "ntfy": {
-        "label": "ntfy Push",
-        "description": (
-            "Notifikasi push ringan ke HP atau desktop tanpa akun via ntfy.sh atau server sendiri."
-        ),
+        "label": "ntfy",
+        "description": "Push notifications to mobile or desktop without an account.",
         "fields": [
             {
                 "key": "NTFY_TOPIC",
-                "label": "Topic Name",
+                "label": "Topic",
                 "secret": False,
                 "required": True,
-                "placeholder": "arisu-alerts-unique",
-                "hint": "Gunakan nama topic yang sulit ditebak.",
+                "placeholder": "arisu-alerts-9f2k",
+                "hint": "Pick a unique, hard-to-guess topic name.",
+                "info": (
+                    "Topics on public ntfy.sh have no password by default, so anyone "
+                    "who guesses the topic name can subscribe to it."
+                ),
             },
             {
                 "key": "NTFY_SERVER",
-                "label": "Server URL (Opsional)",
+                "label": "Server URL",
                 "secret": False,
                 "required": False,
                 "default": "https://ntfy.sh",
                 "placeholder": "https://ntfy.sh",
-                "hint": "Default: https://ntfy.sh.",
+                "hint": "Defaults to https://ntfy.sh.",
             },
         ],
     },
     "llm": {
-        "label": "AI / LLM Ringkasan (BYOK Opsional)",
-        "description": (
-            "Opsional untuk meringkas konten otomatis di workflow headless "
-            "(Gemini API atau endpoint OpenAI-compatible seperti Ollama/OpenRouter)."
+        "label": "LLM Summary",
+        "description": "Optional endpoint for llm.complete steps (falls back cleanly if unset).",
+        "info": (
+            "Works with the Gemini REST API or any OpenAI-compatible server such as local "
+            "Ollama, OpenRouter, Groq, or OpenAI. Leave empty to run purely deterministic flows."
         ),
         "fields": [
             {
                 "key": "GEMINI_API_KEY",
-                "label": "Gemini API Key (Opsional)",
+                "label": "Gemini API key",
                 "secret": True,
                 "required": False,
                 "placeholder": "AIza...",
-                "hint": "Kosongkan jika memakai OpenAI-compatible atau mode deterministik.",
+                "hint": "Optional. Leave blank if using an OpenAI-compatible server.",
             },
             {
                 "key": "LLM_BASE_URL",
-                "label": "OpenAI-Compatible Base URL (Opsional)",
+                "label": "Base URL",
                 "secret": False,
                 "required": False,
                 "placeholder": "http://localhost:11434/v1",
-                "hint": "Untuk Ollama lokal, OpenRouter, DeepSeek, Groq, atau OpenAI.",
+                "hint": "OpenAI-compatible /v1 endpoint (Ollama, OpenRouter, OpenAI).",
+                "info": (
+                    "Use http://localhost:11434/v1 for local Ollama. API key can stay "
+                    "blank for unauthenticated local servers."
+                ),
             },
             {
                 "key": "LLM_API_KEY",
-                "label": "OpenAI-Compatible API Key (Opsional)",
+                "label": "API key",
                 "secret": True,
                 "required": False,
                 "placeholder": "sk-...",
-                "hint": "Biarkan kosong untuk Ollama lokal tanpa auth.",
+                "hint": "Optional for local Ollama; required for hosted APIs.",
             },
             {
                 "key": "LLM_MODEL",
-                "label": "Default Model (Opsional)",
+                "label": "Model",
                 "secret": False,
                 "required": False,
                 "placeholder": "gemini-2.5-flash",
-                "hint": "Default Gemini: gemini-2.5-flash.",
+                "hint": "Defaults to gemini-2.5-flash (Gemini) or gpt-4o-mini (OpenAI-compat).",
             },
         ],
     },
@@ -233,6 +254,7 @@ def get_channel_config_status(
                     "required": bool(f.get("required")),
                     "placeholder": f.get("placeholder", ""),
                     "hint": f.get("hint", ""),
+                    "info": f.get("info", ""),
                     "default": f.get("default", ""),
                     "is_set": is_set,
                     "in_env_file": in_file,
@@ -243,6 +265,7 @@ def get_channel_config_status(
             "id": ch_id,
             "label": schema["label"],
             "description": schema["description"],
+            "info": schema.get("info", ""),
             "configured": required_ok if has_required else any_set,
             "fields": fields_out,
         }

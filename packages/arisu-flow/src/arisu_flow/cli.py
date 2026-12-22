@@ -40,20 +40,20 @@ def _print_json(data: Any) -> None:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="arisu-flow",
-        description="Local-first, zero-credit Python + YAML + MCP workflow automation engine",
+        description="Local-first Python, YAML, and MCP workflow automation engine.",
     )
-    parser.add_argument("--state-dir", default=None, help="Directory for state.json & runs.db")
+    parser.add_argument("--state-dir", default=None, help="Directory for state.json and runs.db")
     parser.add_argument(
-        "--state-file", default=None, help="Explicit path to Git-friendly state.json"
+        "--state-file", default=None, help="Explicit path to state.json"
     )
-    parser.add_argument("--env-file", default=None, help="Optional .env file path")
+    parser.add_argument("--env-file", default=None, help="Path to .env file")
 
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_doc = sub.add_parser("doctor", help="Check runtime, Arisu Lens, and channel readiness")
-    p_doc.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
+    p_doc = sub.add_parser("doctor", help="Check runtime, Arisu Lens, MCP servers, and channels")
+    p_doc.add_argument("--json", action="store_true", dest="as_json", help="Print JSON output")
 
-    p_val = sub.add_parser("validate", help="Validate a .flow.yaml file without executing")
+    p_val = sub.add_parser("validate", help="Validate a .flow.yaml file without running it")
     p_val.add_argument("flow", help="Path to .flow.yaml")
 
     p_list = sub.add_parser("list", help="List .flow.yaml files in a directory")
@@ -62,16 +62,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_run = sub.add_parser("run", help="Run a single .flow.yaml workflow")
     p_run.add_argument("flow", help="Path to .flow.yaml")
     p_run.add_argument(
-        "--dry-run", action="store_true", help="Preview side effects without sending"
+        "--dry-run", action="store_true", help="Preview steps without sending or writing state"
     )
-    p_run.add_argument("--var", action="append", dest="vars", help="Override flow var (KEY=VALUE)")
+    p_run.add_argument(
+        "--var", action="append", dest="vars", help="Override a flow var (KEY=VALUE)"
+    )
 
     p_due = sub.add_parser(
-        "run-due", help="Run only due cron workflows in a directory (CI/Actions)"
+        "run-due", help="Run due cron workflows in a directory (for GitHub Actions or cron)"
     )
     p_due.add_argument("flows_dir", help="Directory containing .flow.yaml files")
     p_due.add_argument(
-        "--dry-run", action="store_true", help="Preview without mutating state/sending"
+        "--dry-run", action="store_true", help="Preview without mutating state or sending"
     )
     p_due.add_argument(
         "--force", action="store_true", help="Run all cron flows regardless of schedule"
@@ -79,28 +81,32 @@ def build_parser() -> argparse.ArgumentParser:
     p_due.add_argument("--lookback-minutes", type=int, default=60)
 
     p_disp = sub.add_parser(
-        "dispatch", help="Send a one-off action (Telegram, Email, Discord, ntfy, HTTP)"
+        "dispatch", help="Send a one-off action (telegram, email, discord, ntfy, multi, http)"
     )
     p_disp.add_argument("channel", choices=sorted(CHANNEL_TO_CONNECTOR))
-    p_disp.add_argument("--text", default="", help="Message body text")
-    p_disp.add_argument("--subject", default="Arisu Flow Notification", help="Email/ntfy subject")
-    p_disp.add_argument("--to", default="", help="Optional override email recipient")
+    p_disp.add_argument("--text", default="", help="Message body")
+    p_disp.add_argument(
+        "--subject", default="Arisu Flow Notification", help="Email or ntfy subject"
+    )
+    p_disp.add_argument("--to", default="", help="Override email recipient")
     p_disp.add_argument("--url", default="", help="Target URL for http channel")
     p_disp.add_argument("--method", default="GET", help="HTTP method for http channel")
-    p_disp.add_argument("--json-body", default="", help="JSON string payload for http channel")
+    p_disp.add_argument("--json-body", default="", help="JSON payload string for http channel")
     p_disp.add_argument("--dry-run", action="store_true", help="Preview without sending")
 
-    p_runs = sub.add_parser("runs", help="Inspect recent execution history from SQLite ledger")
+    p_runs = sub.add_parser("runs", help="Show recent run history from the SQLite ledger")
     p_runs.add_argument("--limit", type=int, default=15)
     p_runs.add_argument("--flow-id", default=None)
 
-    sub.add_parser("init", help="Interactive, transparent CLI setup wizard for ~/.arisu-flow/.env")
+    sub.add_parser("init", help="Interactive setup wizard for ~/.arisu-flow/.env")
 
-    p_ui = sub.add_parser("ui", help="Launch localhost-only (127.0.0.1) Web Wizard & Control Panel")
-    p_ui.add_argument("--host", default="127.0.0.1", help="Loopback host (default: 127.0.0.1)")
+    p_ui = sub.add_parser("ui", help="Start the local web UI on 127.0.0.1")
+    p_ui.add_argument("--host", default="127.0.0.1", help="Loopback bind host (default: 127.0.0.1)")
     p_ui.add_argument("--port", type=int, default=8765, help="Local port (default: 8765)")
     p_ui.add_argument("--flows-dir", default=None, help="Directory of .flow.yaml files")
-    p_ui.add_argument("--no-open", action="store_true", help="Do not auto-open browser tab")
+    p_ui.add_argument(
+        "--no-open", action="store_true", help="Do not open a browser tab automatically"
+    )
 
     return parser
 

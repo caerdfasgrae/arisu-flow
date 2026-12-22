@@ -118,7 +118,7 @@ def test_llm_complete_optional_fallback_gemini_and_openai_compat(
         captured_gemini["url"] = url
         captured_gemini["payload"] = payload
         return {
-            "candidates": [{"content": {"parts": [{"text": "Ringkasan Gemini berhasil."}]}}],
+            "candidates": [{"content": {"parts": [{"text": "Gemini summary ready."}]}}],
             "usageMetadata": {"promptTokenCount": 12, "candidatesTokenCount": 6},
         }
 
@@ -126,18 +126,22 @@ def test_llm_complete_optional_fallback_gemini_and_openai_compat(
     fake_gkey = "AIza" + "FakeGeminiKeyForUnitTest1234567890"
     ctx_gem = _make_ctx(tmp_path, {"GEMINI_API_KEY": fake_gkey}, dry_run=False)
     gem_res = asyncio.run(
-        reg.invoke("llm.complete", {"prompt": "Ringkas rilis ini", "system": "Singkat"}, ctx_gem)
+        reg.invoke(
+            "llm.complete",
+            {"prompt": "Summarize this release", "system": "Concise"},
+            ctx_gem,
+        )
     )
     assert gem_res["ok"] is True
     assert gem_res["provider"] == "gemini"
-    assert gem_res["text"] == "Ringkasan Gemini berhasil."
+    assert gem_res["text"] == "Gemini summary ready."
     assert "systemInstruction" in captured_gemini["payload"]
 
     # 3. OpenAI-compatible provider (e.g. Ollama / OpenRouter)
     def fake_post_oai(url: str, payload: dict[str, Any], headers: dict[str, str], timeout_s=30.0):
         assert url == "http://localhost:11434/v1/chat/completions"
         assert payload["model"] == "qwen2.5:7b"
-        return {"choices": [{"message": {"content": "Ringkasan Ollama lokal."}}]}
+        return {"choices": [{"message": {"content": "Local Ollama summary."}}]}
 
     monkeypatch.setattr(llm_mod, "_post_json", fake_post_oai)
     ctx_oai = _make_ctx(
@@ -145,10 +149,10 @@ def test_llm_complete_optional_fallback_gemini_and_openai_compat(
         {"LLM_BASE_URL": "http://localhost:11434/v1", "LLM_MODEL": "qwen2.5:7b"},
         dry_run=False,
     )
-    oai_res = asyncio.run(reg.invoke("llm.complete", {"prompt": "Ringkas"}, ctx_oai))
+    oai_res = asyncio.run(reg.invoke("llm.complete", {"prompt": "Summarize"}, ctx_oai))
     assert oai_res["ok"] is True
     assert oai_res["provider"] == "openai_compat"
-    assert oai_res["text"] == "Ringkasan Ollama lokal."
+    assert oai_res["text"] == "Local Ollama summary."
 
 
 def test_v02_example_flows_validate_cleanly() -> None:

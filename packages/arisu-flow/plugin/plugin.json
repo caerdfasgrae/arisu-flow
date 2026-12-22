@@ -1,8 +1,8 @@
 {
   "name": "arisu-flow",
   "displayName": "Arisu Flow",
-  "version": "0.1.0",
-  "description": "Local-first, zero-credit Python + YAML + MCP workflow automation engine (Telegram, Arisu HTML Email, HTTP, Git-friendly dedup state, and Arisu Lens).",
+  "version": "0.2.0",
+  "description": "Local-first Python, YAML, and MCP workflow automation engine (Telegram, Arisu HTML Email, Discord, ntfy, HTTP, LLM summary, MCP bridge, and Arisu Lens).",
   "author": "Abyan AI",
   "commands": [
     "arisu-flow"

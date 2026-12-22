@@ -20,7 +20,7 @@ steps:
       channels:
         - telegram
         - email
-      subject: "[Arisu Flow] Snapshot Sistem Lokal (via MCP Bridge)"
-      text: "## Snapshot Sistem Lokal\n- Server MCP: arisu-cua\n- Hasil:\n{{ steps.inspect_pc.output.text | truncate(1200) }}"
+      subject: "[arisu-flow] Local system snapshot (MCP bridge)"
+      text: "## Local System Snapshot\n- MCP server: arisu-cua\n- Output:\n{{ steps.inspect_pc.output.text | truncate(1200) }}"
       source_label: "MCP Bridge"
       footer_label: "Arisu Flow v0.2 · Local MCP"

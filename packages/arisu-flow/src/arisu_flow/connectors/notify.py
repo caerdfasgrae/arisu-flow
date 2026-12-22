@@ -171,7 +171,7 @@ def _http_post_json(url: str, payload: dict[str, Any], timeout_s: float = 20.0) 
         data=data,
         headers={
             "Content-Type": "application/json",
-            "User-Agent": "Arisu-Flow/0.1",
+            "User-Agent": "Arisu-Flow/0.2",
         },
         method="POST",
     )
@@ -408,7 +408,7 @@ async def notify_ntfy(params: dict[str, Any], ctx: ConnectorContext) -> dict[str
             data=text.encode("utf-8"),
             headers={
                 "Title": title.encode("ascii", "ignore").decode("ascii") or "Arisu Flow",
-                "User-Agent": "Arisu-Flow/0.1",
+                "User-Agent": "Arisu-Flow/0.2",
             },
             method="POST",
         )
