@@ -1,0 +1,25 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test-flow:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: astral-sh/setup-uv@v5
+      - name: Sync arisu-flow workspace package
+        working-directory: packages/arisu-flow
+        run: uv sync --extra cua
+      - name: Lint arisu-flow
+        working-directory: packages/arisu-flow
+        run: uv run ruff check src tests
+      - name: Test arisu-flow
+        working-directory: packages/arisu-flow
+        run: uv run pytest -q

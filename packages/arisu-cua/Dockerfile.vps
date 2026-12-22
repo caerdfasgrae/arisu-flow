@@ -1,0 +1,27 @@
+# Lightweight Linux VPS Headless Image for Arisu Computer Use 2.2
+# Runs Chromium CDP (port 9222) + Xvfb virtual display (:99) on a 2 vCPU / 2 GB RAM VPS.
+FROM python:3.11-slim
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    DISPLAY=:99 \
+    PYTHONUNBUFFERED=1
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    chromium \
+    xvfb \
+    xdotool \
+    xauth \
+    ca-certificates \
+    fonts-liberation \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+COPY pyproject.toml README.md LICENSE ./
+COPY src ./src
+
+RUN pip install --no-cache-dir .
+
+EXPOSE 9222
+
+# Start virtual display + headless Chromium CDP + keep container ready for MCP over SSH/exec
+CMD ["sh", "-c", "Xvfb :99 -screen 0 1280x720x24 & chromium --headless=new --no-sandbox --disable-gpu --remote-debugging-address=127.0.0.1 --remote-debugging-port=9222 about:blank & exec python -m arisu_cua.server"]

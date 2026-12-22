@@ -1,0 +1,37 @@
+# Arisu Computer Use (v2.4.0)
+
+> Open-source, local-first, WDAC-safe Computer Use MCP server for Windows 10/11 & Linux VPS.
+> Features Chrome CDP WebSocket batching, Arisu Lens (0-credit local HTML/SPA/YouTube web reader & search), Text-First UIA Diff (-95% text tokens), Auto-ROI Delta crops (-84% image bytes), Physical Mouse & Keyboard Takeover safety, and optional PySide6 2D Pet HUD.
+
+## Quick Setup for Coding Agents
+1. Run diagnostics (zero API keys): `python -m arisu_cua.doctor --json`
+2. Register MCP server safely (preserves existing providers):
+   - Antigravity: `python -m arisu_cua.cli_init --agent antigravity`
+   - Claude Code: `python -m arisu_cua.cli_init --agent claude`
+   - Cursor: `python -m arisu_cua.cli_init --agent cursor`
+   - OpenCode: `python -m arisu_cua.cli_init --agent opencode`
+   - CommandCode (`cmdc`): `python -m arisu_cua.cli_init --agent cmdc`
+   - Interactive wizard: `python -m arisu_cua.cli_init --interactive`
+
+## Core Architecture
+- `src/arisu_cua/server.py`: FastMCP stdio server exposing 11 tools.
+- `src/arisu_cua/browser/cdp_client.py`: Persistent isolated Chrome CDP WebSocket pool (15-45ms/action, batch up to 20 steps).
+- `src/arisu_cua/browser/lens_engine.py`: Arisu Lens v3 orchestrator — `scrape_url`, `scrape_many` (max 5 parallel), `map_site` (`/llms.txt` -> `/sitemap.xml` -> links), `search_web` (Bing RSS -> DuckDuckGo), silent `--headless=new` SPA fallback, YouTube InnerTube, and ETag 15m TTL cache (0 credits).
+- `src/arisu_cua/browser/lens_extractors.py`: Stateless pure parsers (HTML->GFM Markdown with code-fence language, tables, outline & labeled links, GitHub raw resolver, optional `pypdf` PDF extractor, YouTube json3/XML captions & chapters, sitemap/llms.txt/RSS parsers).
+- `src/arisu_cua/perception/uia_diff.py`: Text-First UIA tree diffing (`verify_mode="uia_diff"`).
+- `src/arisu_cua/display/stream_watcher.py`: Local pixel settle detection & Auto-ROI delta cropping (`verify_mode="delta"`).
+- `src/arisu_cua/safety/killswitch.py`: Double-Esc hard abort, corner failsafe, physical mouse contention (>25px), physical keyboard takeover (`WH_KEYBOARD_LL`, `LLKHF_INJECTED == 0`), and automatic modifier key release.
+- `src/arisu_cua/doctor.py`: Zero-API-key diagnostic CLI (`arisu-cua-doctor --json`).
+
+## 11 MCP Tools (`arisu-cua`)
+- `arisu_cu_session_control`
+- `arisu_cu_get_system_context`
+- `arisu_cu_capture_screen`
+- `arisu_cu_inspect_ui_tree`
+- `arisu_cu_mouse_action`
+- `arisu_cu_keyboard_action`
+- `arisu_cu_scroll_action`
+- `arisu_cu_window_action`
+- `arisu_cu_browser_action` (CDP + Arisu Lens v3 `scrape`/`search`/`map`/batch-`scrape`)
+- `arisu_cu_batch_actions`
+- `arisu_cu_wait_and_verify`

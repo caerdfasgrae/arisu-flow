@@ -1,0 +1,57 @@
+id: web-release-radar
+name: "Web & Release Radar (0-Credit Arisu Lens)"
+description: "Monitors a public release/docs page with Arisu Lens v3 (0 credits), deduplicates via Git-friendly JSON state, and sends a clean digest to Telegram and Arisu HTML Email."
+
+trigger:
+  type: cron
+  schedule: "0 8 * * *"
+  timezone: Asia/Jakarta
+
+vars:
+  target_url: "https://github.com/astral-sh/uv/releases"
+  radar_key: "radar:astral-uv-releases"
+  radar_label: "Release Radar"
+
+steps:
+  - id: scrape
+    uses: arisu_lens.scrape
+    timeout_s: 30
+    retry:
+      max_attempts: 2
+      backoff_s: 2.0
+    with:
+      url: "{{ vars.target_url }}"
+      max_chars: 6000
+      only_main_content: true
+
+  - id: dedup
+    uses: state.dedup
+    stop_if_unchanged: true
+    with:
+      key: "{{ vars.radar_key }}"
+      value: "{{ steps.scrape.output.content_hash }}"
+
+  - id: digest
+    uses: format.radar_digest
+    with:
+      label: "{{ vars.radar_label }}"
+      title: "{{ steps.scrape.output.title | default('Page Update') }}"
+      url: "{{ steps.scrape.output.url | default(vars.target_url) }}"
+      outline: "{{ steps.scrape.output.outline }}"
+      markdown: "{{ steps.scrape.output.markdown }}"
+      max_outline: 6
+      max_excerpt_chars: 650
+
+  - id: notify
+    uses: notify.multi
+    retry:
+      max_attempts: 2
+      backoff_s: 2.0
+    with:
+      channels:
+        - telegram
+        - email
+      subject: "{{ steps.digest.output.subject }}"
+      text: "{{ steps.digest.output.text }}"
+      source_label: "{{ vars.radar_label }}"
+      footer_label: "Arisu Flow · 0-Credit Radar"

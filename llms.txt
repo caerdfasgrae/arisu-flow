@@ -1,0 +1,30 @@
+# Arisu Flow (v0.1.0)
+
+> Local-first, zero-credit Python + YAML + MCP workflow automation engine — built to pair cleanly with Arisu Computer Use & Arisu Lens.
+> Hybrid execution: Antigravity / Claude / Cursor MCP (on-demand), GitHub Actions `run-due` (24/7 scheduled, $0 server), and Local CLI (desktop/browser CUA).
+
+## Quick CLI Commands
+- Diagnostics (zero secret values printed): `python -m arisu_flow.cli doctor --json`
+- Validate flow YAML + refs + env presence: `python -m arisu_flow.cli validate examples/web_release_radar.flow.yaml`
+- Safe dry-run preview: `python -m arisu_flow.cli run examples/web_release_radar.flow.yaml --dry-run`
+- Execute live: `python -m arisu_flow.cli run examples/web_release_radar.flow.yaml`
+- Scheduled due-only runner (GitHub Actions / cron): `python -m arisu_flow.cli run-due examples --state-file .arisu-flow/state.json`
+- One-off instant dispatch (Telegram / Email / Discord / ntfy / HTTP): `python -m arisu_flow.cli dispatch telegram --text "Hello" --dry-run`
+- Inspect SQLite run history: `python -m arisu_flow.cli runs --limit 10`
+
+## Core Modules
+- `src/arisu_flow/schema.py`: Strict Pydantic v2 contract for `.flow.yaml` (duplicate ID & forward-ref validation).
+- `src/arisu_flow/template.py`: Zero-`eval()` safe dot-path template interpolation & `when` comparator.
+- `src/arisu_flow/secrets.py`: `.env` + OS env loader with recursive `***REDACTED***` masking across logs, SQLite, and MCP.
+- `src/arisu_flow/state.py`: Hybrid state — Git-friendly atomic `JsonKVStore` (`state.json`) + zero-dep `SqliteRunLedger` (`runs.db`).
+- `src/arisu_flow/engine.py`: Async step runner (retry, backoff, timeout, `when`, `stop_if_unchanged`, `dry_run`, 5-field cron matcher).
+- `src/arisu_flow/connectors/`: `notify.*` (Telegram, Arisu HTML Email, Discord, ntfy, multi), `http.request`, `state.*`, `arisu_lens.*`, `format.radar_digest`.
+- `src/arisu_flow/mcp_server.py`: FastMCP stdio server exposing 6 tools.
+
+## 6 MCP Tools (`arisu-flow`)
+- `arisu_flow_list`
+- `arisu_flow_validate`
+- `arisu_flow_run` (default `dry_run=True`)
+- `arisu_flow_dispatch` (default `dry_run=True`)
+- `arisu_flow_runs`
+- `arisu_flow_doctor`

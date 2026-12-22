@@ -1,0 +1,870 @@
+<!DOCTYPE html>
+<html lang="id" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="arisu-token" content="__ARISU_SESSION_TOKEN__">
+  <title>Arisu Flow Studio (Lokal)</title>
+  <style>
+    :root {
+      --canvas: #F4F7FB;
+      --surface: #FFFFFF;
+      --surface-subtle: #EAF0F8;
+      --border: #CBD8E8;
+      --border-strong: #94A8C4;
+      --ink: #0F172A;
+      --ink-secondary: #334155;
+      --ink-muted: #475569;
+      --accent: #1C3F7A;
+      --accent-hover: #153161;
+      --accent-ink: #FFFFFF;
+      --ok-bg: #DCFCE7;
+      --ok-ink: #166534;
+      --err-bg: #FEE2E2;
+      --err-ink: #991B1B;
+      --warn-bg: #FEF3C7;
+      --warn-ink: #92400E;
+      --focus-ring: #1C3F7A;
+      --radius-sm: 6px;
+      --radius-md: 10px;
+      --font-sans: "Segoe UI", system-ui, -apple-system, Roboto, sans-serif;
+      --font-mono: "Cascadia Mono", ui-monospace, SFMono-Regular, Consolas, monospace;
+    }
+
+    html[data-theme="dark"] {
+      --canvas: #0B1220;
+      --surface: #131D31;
+      --surface-subtle: #1B2842;
+      --border: #2B3D5E;
+      --border-strong: #4A6491;
+      --ink: #F1F5F9;
+      --ink-secondary: #CBD5E1;
+      --ink-muted: #94A3B8;
+      --accent: #93C5FD;
+      --accent-hover: #BFDBFE;
+      --accent-ink: #0B1220;
+      --ok-bg: #14532D;
+      --ok-ink: #BBF7D0;
+      --err-bg: #7F1D1D;
+      --err-ink: #FECACA;
+      --warn-bg: #78350F;
+      --warn-ink: #FEF3C7;
+      --focus-ring: #93C5FD;
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      font-family: var(--font-sans);
+      background: var(--canvas);
+      color: var(--ink);
+      line-height: 1.55;
+      font-size: clamp(0.95rem, 0.92rem + 0.15vw, 1rem);
+    }
+
+    a[href], button, select, summary, label[for], input[type="checkbox"], [role="tab"] {
+      cursor: pointer;
+    }
+    button:disabled, input:disabled, select:disabled {
+      cursor: not-allowed;
+      opacity: 0.6;
+    }
+
+    :focus-visible {
+      outline: 3px solid var(--focus-ring);
+      outline-offset: 2px;
+    }
+
+    .skip-link {
+      position: absolute;
+      left: -9999px;
+      top: 0;
+      background: var(--accent);
+      color: var(--accent-ink);
+      padding: 12px 16px;
+      font-weight: 600;
+      z-index: 100;
+    }
+    .skip-link:focus { left: 12px; top: 12px; border-radius: var(--radius-sm); }
+
+    .container {
+      width: 100%;
+      max-width: 960px;
+      margin: 0 auto;
+      padding: 0 16px;
+    }
+
+    header.topbar {
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      padding: 16px 0;
+    }
+
+    .topbar-inner {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .brand h1 {
+      margin: 0;
+      font-size: clamp(1.2rem, 1.05rem + 0.6vw, 1.45rem);
+      font-weight: 700;
+      letter-spacing: -0.01em;
+    }
+    .brand p {
+      margin: 2px 0 0 0;
+      font-size: 0.88rem;
+      color: var(--ink-muted);
+    }
+
+    .topbar-actions {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .status-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 10px;
+      border-radius: var(--radius-sm);
+      font-size: 0.82rem;
+      font-weight: 600;
+      background: var(--surface-subtle);
+      color: var(--ink-secondary);
+      border: 1px solid var(--border);
+    }
+    .status-chip.ok { background: var(--ok-bg); color: var(--ok-ink); border-color: transparent; }
+    .status-chip.err { background: var(--err-bg); color: var(--err-ink); border-color: transparent; }
+    .status-chip.warn { background: var(--warn-bg); color: var(--warn-ink); border-color: transparent; }
+
+    nav.tabs {
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+    }
+    .tabs-inner {
+      display: flex;
+      gap: 6px;
+      overflow-x: auto;
+      padding: 8px 0;
+    }
+
+    .tab-btn {
+      min-height: 44px;
+      padding: 10px 16px;
+      border: 1px solid transparent;
+      border-radius: var(--radius-sm);
+      background: transparent;
+      color: var(--ink-secondary);
+      font-family: inherit;
+      font-size: 0.94rem;
+      font-weight: 600;
+      white-space: nowrap;
+      transition: background-color 0.15s ease, color 0.15s ease;
+    }
+    .tab-btn:hover { background: var(--surface-subtle); color: var(--ink); }
+    .tab-btn[aria-selected="true"] {
+      background: var(--accent);
+      color: var(--accent-ink);
+    }
+
+    main { padding: 24px 0 48px 0; }
+
+    .panel[hidden] { display: none; }
+
+    .section-head {
+      margin-bottom: 18px;
+    }
+    .section-head h2 {
+      margin: 0 0 4px 0;
+      font-size: 1.2rem;
+    }
+    .section-head p {
+      margin: 0;
+      color: var(--ink-muted);
+      font-size: 0.93rem;
+    }
+
+    .env-banner {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      padding: 14px 16px;
+      margin-bottom: 18px;
+    }
+    .mono {
+      font-family: var(--font-mono);
+      font-size: 0.86rem;
+      word-break: break-all;
+    }
+
+    .channel-grid {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 16px;
+    }
+    @media (min-width: 720px) {
+      .channel-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      padding: 18px;
+      min-width: 0;
+    }
+    .card-head {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 8px;
+    }
+    .card-head h3 {
+      margin: 0;
+      font-size: 1.04rem;
+    }
+    .card-desc {
+      margin: 0 0 14px 0;
+      color: var(--ink-muted);
+      font-size: 0.88rem;
+    }
+
+    .field {
+      margin-bottom: 12px;
+    }
+    .field label {
+      display: flex;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 0.87rem;
+      font-weight: 600;
+      margin-bottom: 5px;
+      color: var(--ink);
+    }
+    .field .hint {
+      font-size: 0.8rem;
+      color: var(--ink-muted);
+      margin-top: 4px;
+    }
+    .field input[type="text"],
+    .field input[type="password"],
+    .field input[type="url"],
+    .field textarea {
+      width: 100%;
+      min-height: 44px;
+      padding: 10px 12px;
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius-sm);
+      background: var(--surface);
+      color: var(--ink);
+      font-family: inherit;
+      font-size: 0.94rem;
+    }
+    .field textarea {
+      min-height: 84px;
+      resize: vertical;
+    }
+
+    .btn-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      margin-top: 14px;
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-height: 44px;
+      padding: 10px 16px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border-strong);
+      background: var(--surface);
+      color: var(--ink);
+      font-family: inherit;
+      font-size: 0.92rem;
+      font-weight: 600;
+      transition: background-color 0.15s ease, transform 0.08s ease;
+    }
+    .btn:hover:not(:disabled) { background: var(--surface-subtle); }
+    .btn:active:not(:disabled) { transform: translateY(1px); }
+
+    .btn-primary {
+      background: var(--accent);
+      color: var(--accent-ink);
+      border-color: var(--accent);
+    }
+    .btn-primary:hover:not(:disabled) {
+      background: var(--accent-hover);
+      border-color: var(--accent-hover);
+    }
+
+    .btn-danger {
+      background: var(--err-bg);
+      color: var(--err-ink);
+      border-color: transparent;
+    }
+
+    .alert-box {
+      padding: 12px 14px;
+      border-radius: var(--radius-sm);
+      margin-top: 14px;
+      font-size: 0.9rem;
+      border: 1px solid var(--border);
+      background: var(--surface-subtle);
+      color: var(--ink);
+    }
+    .alert-box.ok { background: var(--ok-bg); color: var(--ok-ink); border-color: transparent; }
+    .alert-box.err { background: var(--err-bg); color: var(--err-ink); border-color: transparent; }
+
+    pre.code-out {
+      margin: 12px 0 0 0;
+      padding: 12px;
+      border-radius: var(--radius-sm);
+      background: var(--canvas);
+      border: 1px solid var(--border);
+      font-family: var(--font-mono);
+      font-size: 0.82rem;
+      overflow-x: auto;
+      white-space: pre-wrap;
+      word-break: break-word;
+      max-height: 360px;
+    }
+
+    .flow-list, .run-list {
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    .run-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 14px 16px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+    }
+
+    .empty-state {
+      padding: 28px 20px;
+      text-align: center;
+      background: var(--surface);
+      border: 1px dashed var(--border-strong);
+      border-radius: var(--radius-md);
+      color: var(--ink-secondary);
+    }
+    .empty-state p { margin: 0 0 12px 0; }
+
+    dialog.modal {
+      width: min(560px, calc(100vw - 24px));
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius-md);
+      background: var(--surface);
+      color: var(--ink);
+      padding: 20px;
+      box-shadow: 0 16px 40px rgba(15, 23, 42, 0.25);
+    }
+    dialog.modal::backdrop { background: rgba(15, 23, 42, 0.55); }
+    dialog.modal h3 { margin: 0 0 8px 0; font-size: 1.1rem; }
+
+    .diff-list {
+      list-style: none;
+      padding: 0;
+      margin: 12px 0;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .diff-list li {
+      padding: 8px 10px;
+      border-radius: var(--radius-sm);
+      background: var(--surface-subtle);
+      font-family: var(--font-mono);
+      font-size: 0.84rem;
+      word-break: break-all;
+    }
+
+    footer {
+      border-top: 1px solid var(--border);
+      padding: 16px 0 28px 0;
+      color: var(--ink-muted);
+      font-size: 0.84rem;
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      * { transition: none !important; animation: none !important; }
+    }
+  </style>
+</head>
+<body>
+  <a class="skip-link" href="#main-content">Lewati ke konten utama</a>
+
+  <header class="topbar">
+    <div class="container topbar-inner">
+      <div class="brand">
+        <h1>Arisu Flow Studio</h1>
+        <p>Kontrol otomatisasi lokal, transparan, 0 kredit (127.0.0.1 saja)</p>
+      </div>
+      <div class="topbar-actions">
+        <span id="lens-badge" class="status-chip">Memeriksa runtime...</span>
+        <button id="theme-toggle" type="button" class="btn" aria-pressed="false">
+          Mode Gelap
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <nav class="tabs" aria-label="Navigasi utama">
+    <div class="container tabs-inner" role="tablist">
+      <button type="button" class="tab-btn" role="tab" id="tab-setup" aria-controls="panel-setup" aria-selected="true">
+        1. Setup Channel &amp; .env
+      </button>
+      <button type="button" class="tab-btn" role="tab" id="tab-flows" aria-controls="panel-flows" aria-selected="false">
+        2. Workflow Runner
+      </button>
+      <button type="button" class="tab-btn" role="tab" id="tab-runs" aria-controls="panel-runs" aria-selected="false">
+        3. Riwayat Eksekusi
+      </button>
+    </div>
+  </nav>
+
+  <main id="main-content" class="container">
+    <div id="global-status" class="alert-box" role="status" aria-live="polite" hidden></div>
+
+    <!-- TAB 1: SETUP CHANNEL & .ENV -->
+    <section id="panel-setup" class="panel" role="tabpanel" aria-labelledby="tab-setup">
+      <div class="section-head">
+        <h2>Setup Channel Notifikasi (BYOK Lokal)</h2>
+        <p>Pilih channel yang ingin kamu pakai saja. Nilai rahasia tidak pernah dikirim kembali ke browser dan setiap perubahan akan menampilkan pratinjau sebelum ditulis ke disk.</p>
+      </div>
+
+      <div class="env-banner">
+        <div>
+          <strong>File target:</strong>
+          <span id="env-path-text" class="mono">Memuat lokasi file...</span>
+        </div>
+        <button id="btn-preview-save" type="button" class="btn btn-primary">
+          Pratinjau &amp; Simpan Perubahan
+        </button>
+      </div>
+
+      <div id="channel-grid" class="channel-grid">
+        <div class="empty-state"><p>Memuat daftar channel...</p></div>
+      </div>
+
+      <div class="card" style="margin-top: 18px;">
+        <div class="card-head">
+          <h3>Uji Kirim Pesan Cepat (Instant Dispatch)</h3>
+        </div>
+        <p class="card-desc">Uji koneksi channel secara aman dengan Dry-Run terlebih dahulu sebelum mengirim pesan sungguhan.</p>
+        <div class="field">
+          <label for="dispatch-channel">Pilih Channel</label>
+          <select id="dispatch-channel" style="width:100%;min-height:44px;padding:10px 12px;border:1px solid var(--border-strong);border-radius:var(--radius-sm);background:var(--surface);color:var(--ink);font-size:0.94rem;">
+            <option value="telegram">Telegram Bot</option>
+            <option value="email">Email SMTP (Arisu HTML Card)</option>
+            <option value="discord">Discord Webhook</option>
+            <option value="ntfy">ntfy Push</option>
+            <option value="multi">Semua Channel Terkonfigurasi (Multi)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="dispatch-subject">Subjek (untuk Email / ntfy)</label>
+          <input id="dispatch-subject" type="text" value="Tes Koneksi Arisu Flow" placeholder="Subjek pesan">
+        </div>
+        <div class="field">
+          <label for="dispatch-text">Isi Pesan Uji Coba</label>
+          <textarea id="dispatch-text" placeholder="Tulis pesan uji coba...">## Tes Arisu Flow Lokal
+- Koneksi channel berhasil diverifikasi.</textarea>
+        </div>
+        <div class="btn-row">
+          <button id="btn-dispatch-dry" type="button" class="btn">Uji Dry-Run (Aman)</button>
+          <button id="btn-dispatch-live" type="button" class="btn btn-primary">Kirim Pesan Sungguhan</button>
+        </div>
+        <pre id="dispatch-output" class="code-out" hidden></pre>
+      </div>
+    </section>
+
+    <!-- TAB 2: WORKFLOW RUNNER -->
+    <section id="panel-flows" class="panel" role="tabpanel" aria-labelledby="tab-flows" hidden>
+      <div class="section-head">
+        <h2>Workflow Runner (.flow.yaml)</h2>
+        <p>Validasi dan jalankan workflow lokal dengan pratinjau Dry-Run terlebih dahulu. Kamu dapat mengubah variabel target sebelum mengeksekusi.</p>
+      </div>
+      <div id="flows-container" class="flow-list">
+        <div class="empty-state"><p>Memuat daftar workflow...</p></div>
+      </div>
+    </section>
+
+    <!-- TAB 3: RUN HISTORY -->
+    <section id="panel-runs" class="panel" role="tabpanel" aria-labelledby="tab-runs" hidden>
+      <div class="section-head">
+        <h2>Riwayat Eksekusi &amp; Audit Log (SQLite)</h2>
+        <p>Semua rahasia otomatis disamarkan (***REDACTED***) sebelum dicatat ke ledger SQLite lokal.</p>
+      </div>
+      <div class="btn-row" style="margin-bottom: 14px; margin-top: 0;">
+        <button id="btn-refresh-runs" type="button" class="btn">Muat Ulang Riwayat</button>
+      </div>
+      <div id="runs-container" class="run-list">
+        <div class="empty-state"><p>Memuat riwayat eksekusi...</p></div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="container">
+      Arisu Flow v0.1 Lokal. Hanya berjalan di 127.0.0.1 dengan token sesi acak. Tidak ada data yang keluar tanpa aksi eksplisit dari kamu.
+    </div>
+  </footer>
+
+  <!-- MODAL: TRANSPARENT ENV PREVIEW -->
+  <dialog id="preview-dialog" class="modal" aria-labelledby="preview-title">
+    <h3 id="preview-title">Pratinjau Perubahan File .env</h3>
+    <p id="preview-desc" style="margin:0;color:var(--ink-muted);font-size:0.9rem;"></p>
+    <ul id="preview-diff-list" class="diff-list"></ul>
+    <div class="btn-row" style="justify-content: flex-end;">
+      <button id="btn-cancel-save" type="button" class="btn">Batal</button>
+      <button id="btn-confirm-save" type="button" class="btn btn-primary">Simpan ke .env</button>
+    </div>
+  </dialog>
+
+  <!-- MODAL: RUN STEP TRACE -->
+  <dialog id="trace-dialog" class="modal" aria-labelledby="trace-title">
+    <h3 id="trace-title">Detail Langkah Eksekusi</h3>
+    <pre id="trace-content" class="code-out"></pre>
+    <div class="btn-row" style="justify-content: flex-end;">
+      <button id="btn-close-trace" type="button" class="btn btn-primary">Tutup</button>
+    </div>
+  </dialog>
+
+  <script>
+    const TOKEN = document.querySelector('meta[name="arisu-token"]')?.content || "";
+    let stateOverview = null;
+    let pendingUpdates = {};
+
+    function showStatus(msg, kind = "ok") {
+      const box = document.getElementById("global-status");
+      box.textContent = msg;
+      box.className = "alert-box " + kind;
+      box.hidden = false;
+    }
+
+    async function apiFetch(url, options = {}) {
+      const headers = Object.assign({ "Content-Type": "application/json" }, options.headers || {});
+      if ((options.method || "GET").toUpperCase() !== "GET") {
+        headers["X-Arisu-Token"] = TOKEN;
+      }
+      const resp = await fetch(url, Object.assign({}, options, { headers }));
+      const data = await resp.json();
+      if (!resp.ok && data.error) {
+        throw new Error(data.error);
+      }
+      return data;
+    }
+
+    // Theme toggle (R-21 & R-34)
+    function applyTheme(theme) {
+      document.documentElement.setAttribute("data-theme", theme);
+      const btn = document.getElementById("theme-toggle");
+      const isDark = theme === "dark";
+      btn.textContent = isDark ? "Mode Terang" : "Mode Gelap";
+      btn.setAttribute("aria-pressed", String(isDark));
+      try { localStorage.setItem("arisu_flow_theme", theme); } catch {}
+    }
+    const savedTheme = (() => { try { return localStorage.getItem("arisu_flow_theme"); } catch { return null; } })();
+    if (savedTheme === "dark" || savedTheme === "light") applyTheme(savedTheme);
+    document.getElementById("theme-toggle").addEventListener("click", () => {
+      const cur = document.documentElement.getAttribute("data-theme");
+      applyTheme(cur === "dark" ? "light" : "dark");
+    });
+
+    // Tabs (keyboard & click)
+    const tabBtns = Array.from(document.querySelectorAll('[role="tab"]'));
+    tabBtns.forEach((btn) => {
+      btn.addEventListener("click", () => {
+        tabBtns.forEach((b) => {
+          const active = b === btn;
+          b.setAttribute("aria-selected", String(active));
+          document.getElementById(b.getAttribute("aria-controls")).hidden = !active;
+        });
+      });
+    });
+
+    function renderChannels(config) {
+      document.getElementById("env-path-text").textContent = config.env_path;
+      const grid = document.getElementById("channel-grid");
+      grid.innerHTML = "";
+      Object.values(config.channels).forEach((ch) => {
+        const card = document.createElement("article");
+        card.className = "card";
+        const badgeCls = ch.configured ? "status-chip ok" : "status-chip";
+        const badgeTxt = ch.configured ? "Siap Dipakai" : "Belum Diatur";
+
+        let fieldsHtml = "";
+        ch.fields.forEach((f) => {
+          const inputType = f.secret ? "password" : "text";
+          const statusLabel = f.is_set ? "Sudah terisi" : (f.required ? "Wajib" : "Opsional");
+          const placeholder = f.secret && f.is_set ? "Kosongkan jika tidak ingin mengubah" : (f.placeholder || "");
+          fieldsHtml += `
+            <div class="field">
+              <label for="field-${f.key}">
+                <span>${f.label} <span class="mono" style="font-weight:400;color:var(--ink-muted)">(${f.key})</span></span>
+                <span style="font-size:0.78rem;color:var(--ink-muted)">${statusLabel}</span>
+              </label>
+              <input id="field-${f.key}" data-env-key="${f.key}" type="${inputType}"
+                     value="${f.secret ? "" : (f.value || "").replace(/"/g, "&quot;")}"
+                     placeholder="${placeholder.replace(/"/g, "&quot;")}"
+                     autocomplete="off">
+              <div class="hint">${f.hint || ""}</div>
+            </div>
+          `;
+        });
+
+        card.innerHTML = `
+          <div class="card-head">
+            <h3>${ch.label}</h3>
+            <span class="${badgeCls}">${badgeTxt}</span>
+          </div>
+          <p class="card-desc">${ch.description}</p>
+          ${fieldsHtml}
+        `;
+        grid.appendChild(card);
+      });
+    }
+
+    function renderFlows(flows) {
+      const box = document.getElementById("flows-container");
+      box.innerHTML = "";
+      if (!flows || flows.length === 0) {
+        box.innerHTML = `<div class="empty-state"><p>Belum ada file .flow.yaml di direktori workflow.</p><p class="mono">Tambahkan file *.flow.yaml lalu muat ulang halaman ini.</p></div>`;
+        return;
+      }
+      flows.forEach((fl, idx) => {
+        const card = document.createElement("article");
+        card.className = "card";
+        if (!fl.ok) {
+          card.innerHTML = `<h3>Error membaca workflow</h3><p class="mono">${fl.path}</p><div class="alert-box err">${fl.error}</div>`;
+          box.appendChild(card);
+          return;
+        }
+        const sched = fl.trigger?.type === "cron" ? `Cron: ${fl.trigger.schedule} (${fl.trigger.timezone})` : "Manual";
+        card.innerHTML = `
+          <div class="card-head">
+            <div>
+              <h3>${fl.flow_name}</h3>
+              <div class="mono" style="color:var(--ink-muted);margin-top:2px;">${fl.flow_id} | ${sched} | ${fl.step_count} langkah</div>
+            </div>
+            <span class="status-chip">${fl.last_run ? "Terakhir: " + fl.last_run.status : "Belum pernah jalan"}</span>
+          </div>
+          <div class="field" style="margin-top:12px;">
+            <label for="var-url-${idx}">Override target_url (Opsional)</label>
+            <input id="var-url-${idx}" type="url" placeholder="Biarkan kosong untuk memakai URL bawaan workflow">
+          </div>
+          <div class="btn-row">
+            <button type="button" class="btn" data-action="validate" data-idx="${idx}">Validasi</button>
+            <button type="button" class="btn btn-primary" data-action="dry" data-idx="${idx}">Dry-Run (Aman)</button>
+            <button type="button" class="btn btn-danger" data-action="live" data-idx="${idx}">Jalankan Live</button>
+          </div>
+          <pre id="flow-out-${idx}" class="code-out" hidden></pre>
+        `;
+        box.appendChild(card);
+
+        card.querySelectorAll("button[data-action]").forEach((btn) => {
+          btn.addEventListener("click", async () => {
+            const action = btn.dataset.action;
+            const outEl = document.getElementById(`flow-out-${idx}`);
+            const overrideUrl = document.getElementById(`var-url-${idx}`).value.trim();
+            if (action === "live") {
+              const ok = window.confirm(`Jalankan workflow "${fl.flow_name}" secara LIVE (dapat mengirim notifikasi & memperbarui state)?`);
+              if (!ok) return;
+            }
+            outEl.hidden = false;
+            outEl.textContent = "Sedang memproses...";
+            try {
+              let res;
+              if (action === "validate") {
+                res = await apiFetch("/api/flows/validate", {
+                  method: "POST",
+                  body: JSON.stringify({ flow_path: fl.path }),
+                });
+              } else {
+                const payload = { flow_path: fl.path, dry_run: action !== "live" };
+                if (overrideUrl) payload.vars_override = { target_url: overrideUrl };
+                res = await apiFetch("/api/flows/run", {
+                  method: "POST",
+                  body: JSON.stringify(payload),
+                });
+                loadOverview(true);
+              }
+              outEl.textContent = JSON.stringify(res, null, 2);
+            } catch (err) {
+              outEl.textContent = "Error: " + err.message;
+            }
+          });
+        });
+      });
+    }
+
+    function renderRuns(runs) {
+      const box = document.getElementById("runs-container");
+      box.innerHTML = "";
+      if (!runs || runs.length === 0) {
+        box.innerHTML = `<div class="empty-state"><p>Belum ada riwayat eksekusi di ledger SQLite.</p><p>Buka tab <strong>2. Workflow Runner</strong> lalu klik <strong>Dry-Run (Aman)</strong> untuk melihat log pertama di sini.</p></div>`;
+        return;
+      }
+      runs.forEach((r) => {
+        const row = document.createElement("div");
+        row.className = "run-row";
+        const cls = r.status === "success" || r.status === "skipped_unchanged" ? "status-chip ok" : "status-chip err";
+        row.innerHTML = `
+          <div>
+            <strong>${r.flow_name}</strong>
+            <div class="mono" style="color:var(--ink-muted)">ID: ${r.run_id} | ${r.started_at} | ${r.duration_ms ?? 0} ms | ${r.dry_run ? "DRY-RUN" : "LIVE"}</div>
+          </div>
+          <div style="display:flex;align-items:center;gap:10px;">
+            <span class="${cls}">${r.status}</span>
+            <button type="button" class="btn" data-run-id="${r.run_id}">Lihat Detail</button>
+          </div>
+        `;
+        row.querySelector("button[data-run-id]").addEventListener("click", async () => {
+          const dlg = document.getElementById("trace-dialog");
+          const pre = document.getElementById("trace-content");
+          pre.textContent = "Memuat detail langkah...";
+          dlg.showModal();
+          try {
+            const detail = await apiFetch(`/api/runs/${encodeURIComponent(r.run_id)}`);
+            pre.textContent = JSON.stringify(detail, null, 2);
+          } catch (err) {
+            pre.textContent = "Gagal memuat detail: " + err.message;
+          }
+        });
+        box.appendChild(row);
+      });
+    }
+
+    async function loadOverview(runsOnly = false) {
+      try {
+        const data = await apiFetch("/api/overview");
+        stateOverview = data;
+        const badge = document.getElementById("lens-badge");
+        badge.textContent = data.doctor.arisu_lens_available ? "Arisu Lens: Aktif (0 kredit)" : "Arisu Lens: Opsional";
+        badge.className = data.doctor.arisu_lens_available ? "status-chip ok" : "status-chip warn";
+        if (!runsOnly) {
+          renderChannels(data.config);
+          renderFlows(data.flows);
+        }
+        renderRuns(data.runs);
+      } catch (err) {
+        showStatus("Gagal memuat status lokal: " + err.message, "err");
+      }
+    }
+
+    // Transparent .env preview + save dialog
+    const previewDlg = document.getElementById("preview-dialog");
+    document.getElementById("btn-preview-save").addEventListener("click", async () => {
+      const updates = {};
+      document.querySelectorAll("input[data-env-key]").forEach((el) => {
+        const val = el.value.trim();
+        if (val) updates[el.dataset.envKey] = val;
+      });
+      try {
+        const res = await apiFetch("/api/env/preview", {
+          method: "POST",
+          body: JSON.stringify({ updates }),
+        });
+        if (res.change_count === 0) {
+          showStatus("Tidak ada perubahan baru untuk disimpan.", "ok");
+          return;
+        }
+        pendingUpdates = updates;
+        document.getElementById("preview-desc").textContent =
+          `Perubahan berikut akan ditulis secara atomik ke ${res.env_path}. Nilai rahasia disamarkan.`;
+        const ul = document.getElementById("preview-diff-list");
+        ul.innerHTML = "";
+        res.changes.forEach((c) => {
+          const li = document.createElement("li");
+          li.textContent = `[${c.action.toUpperCase()}] ${c.key} = ${c.preview_value}`;
+          ul.appendChild(li);
+        });
+        previewDlg.showModal();
+      } catch (err) {
+        showStatus("Gagal membuat pratinjau: " + err.message, "err");
+      }
+    });
+
+    document.getElementById("btn-cancel-save").addEventListener("click", () => previewDlg.close());
+    document.getElementById("btn-confirm-save").addEventListener("click", async () => {
+      try {
+        const res = await apiFetch("/api/env/save", {
+          method: "POST",
+          body: JSON.stringify({ updates: pendingUpdates }),
+        });
+        previewDlg.close();
+        pendingUpdates = {};
+        showStatus(`Berhasil menyimpan ${res.change_count} perubahan ke ${res.env_path}.`, "ok");
+        renderChannels(res.config);
+      } catch (err) {
+        previewDlg.close();
+        showStatus("Gagal menyimpan .env: " + err.message, "err");
+      }
+    });
+
+    document.getElementById("btn-close-trace").addEventListener("click", () => {
+      document.getElementById("trace-dialog").close();
+    });
+
+    // Instant dispatch
+    async function runDispatch(dryRun) {
+      const ch = document.getElementById("dispatch-channel").value;
+      const subject = document.getElementById("dispatch-subject").value.trim();
+      const text = document.getElementById("dispatch-text").value.trim();
+      const outEl = document.getElementById("dispatch-output");
+      if (!text) {
+        showStatus("Isi pesan uji coba tidak boleh kosong.", "err");
+        return;
+      }
+      if (!dryRun) {
+        const ok = window.confirm(`Kirim pesan sungguhan ke channel "${ch}" sekarang?`);
+        if (!ok) return;
+      }
+      outEl.hidden = false;
+      outEl.textContent = dryRun ? "Menyiapkan pratinjau Dry-Run..." : "Mengirim pesan...";
+      try {
+        const res = await apiFetch("/api/dispatch", {
+          method: "POST",
+          body: JSON.stringify({
+            channel: ch,
+            dry_run: dryRun,
+            payload: { subject, title: subject, text },
+          }),
+        });
+        outEl.textContent = JSON.stringify(res, null, 2);
+      } catch (err) {
+        outEl.textContent = "Error: " + err.message;
+      }
+    }
+    document.getElementById("btn-dispatch-dry").addEventListener("click", () => runDispatch(true));
+    document.getElementById("btn-dispatch-live").addEventListener("click", () => runDispatch(false));
+    document.getElementById("btn-refresh-runs").addEventListener("click", () => loadOverview(true));
+
+    loadOverview(false);
+  </script>
+</body>
+</html>

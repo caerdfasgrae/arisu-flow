@@ -1,0 +1,13 @@
+[package]
+name = "arisu-native"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Optional PyO3 Rust native hot-path accelerator for Arisu Computer Use"
+
+[lib]
+name = "arisu_native"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3 = { version = "0.22", features = ["extension-module"] }

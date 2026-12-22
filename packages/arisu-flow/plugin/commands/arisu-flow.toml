@@ -1,0 +1,6 @@
+description = "Run, validate, or dispatch local 0-credit automations via Arisu Flow MCP (Telegram, Arisu HTML Email, HTTP, Arisu Lens)."
+prompt = """
+Use the `arisu-flow` MCP server tools (`arisu_flow_doctor`, `arisu_flow_list`, `arisu_flow_validate`, `arisu_flow_run`, `arisu_flow_dispatch`, `arisu_flow_runs`).
+Always validate and preview with `dry_run=True` before live side effects unless explicitly asked to send immediately.
+Never expose raw secret values in responses.
+"""

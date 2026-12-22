@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "arisu-flow": {
+      "command": "python",
+      "type": "stdio",
+      "args": [
+        "-m",
+        "arisu_flow.mcp_server"
+      ]
+    }
+  }
+}

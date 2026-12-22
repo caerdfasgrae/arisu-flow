@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "arisu-cua": {
+      "command": "python",
+      "type": "stdio",
+      "args": [
+        "-m",
+        "arisu_cua.server"
+      ]
+    }
+  }
+}
