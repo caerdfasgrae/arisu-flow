@@ -32,9 +32,7 @@ def validate_cron_fields(expr: str) -> None:
             if len(step_parts) > 2:
                 raise ValueError(f"Invalid step syntax in cron field {token!r}")
             base = step_parts[0]
-            if len(step_parts) == 2 and (
-                not step_parts[1].isdigit() or int(step_parts[1]) <= 0
-            ):
+            if len(step_parts) == 2 and (not step_parts[1].isdigit() or int(step_parts[1]) <= 0):
                 raise ValueError(f"Invalid step value in cron field {token!r}")
             if base == "*":
                 continue

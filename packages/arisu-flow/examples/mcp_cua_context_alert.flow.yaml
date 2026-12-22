@@ -1,0 +1,26 @@
+id: mcp-cua-system-snapshot
+name: "Hybrid Local MCP Bridge (Arisu CUA -> Telegram & Email)"
+description: "Demonstrates calling a local stdio MCP server (`arisu-cua`) directly from a `.flow.yaml` step and dispatching the result to Telegram and Email."
+
+trigger:
+  type: manual
+
+steps:
+  - id: inspect_pc
+    uses: mcp.call
+    timeout_s: 25
+    with:
+      server: "arisu-cua"
+      tool: "arisu_cu_get_system_context"
+      arguments: {}
+
+  - id: notify
+    uses: notify.multi
+    with:
+      channels:
+        - telegram
+        - email
+      subject: "[Arisu Flow] Snapshot Sistem Lokal (via MCP Bridge)"
+      text: "## Snapshot Sistem Lokal\n- Server MCP: arisu-cua\n- Hasil:\n{{ steps.inspect_pc.output.text | truncate(1200) }}"
+      source_label: "MCP Bridge"
+      footer_label: "Arisu Flow v0.2 · Local MCP"

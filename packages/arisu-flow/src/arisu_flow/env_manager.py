@@ -122,6 +122,47 @@ CHANNEL_SCHEMAS: dict[str, dict[str, Any]] = {
             },
         ],
     },
+    "llm": {
+        "label": "AI / LLM Ringkasan (BYOK Opsional)",
+        "description": (
+            "Opsional untuk meringkas konten otomatis di workflow headless "
+            "(Gemini API atau endpoint OpenAI-compatible seperti Ollama/OpenRouter)."
+        ),
+        "fields": [
+            {
+                "key": "GEMINI_API_KEY",
+                "label": "Gemini API Key (Opsional)",
+                "secret": True,
+                "required": False,
+                "placeholder": "AIza...",
+                "hint": "Kosongkan jika memakai OpenAI-compatible atau mode deterministik.",
+            },
+            {
+                "key": "LLM_BASE_URL",
+                "label": "OpenAI-Compatible Base URL (Opsional)",
+                "secret": False,
+                "required": False,
+                "placeholder": "http://localhost:11434/v1",
+                "hint": "Untuk Ollama lokal, OpenRouter, DeepSeek, Groq, atau OpenAI.",
+            },
+            {
+                "key": "LLM_API_KEY",
+                "label": "OpenAI-Compatible API Key (Opsional)",
+                "secret": True,
+                "required": False,
+                "placeholder": "sk-...",
+                "hint": "Biarkan kosong untuk Ollama lokal tanpa auth.",
+            },
+            {
+                "key": "LLM_MODEL",
+                "label": "Default Model (Opsional)",
+                "secret": False,
+                "required": False,
+                "placeholder": "gemini-2.5-flash",
+                "hint": "Default Gemini: gemini-2.5-flash.",
+            },
+        ],
+    },
 }
 
 
@@ -170,10 +211,14 @@ def get_channel_config_status(
     channels_out: dict[str, Any] = {}
     for ch_id, schema in CHANNEL_SCHEMAS.items():
         fields_out: list[dict[str, Any]] = []
+        has_required = any(bool(f.get("required")) for f in schema["fields"])
         required_ok = True
+        any_set = False
         for f in schema["fields"]:
             key = f["key"]
             is_set = store.has(key)
+            if is_set:
+                any_set = True
             if f.get("required") and not is_set:
                 required_ok = False
             in_file = bool(file_vals.get(key, "").strip())
@@ -198,7 +243,7 @@ def get_channel_config_status(
             "id": ch_id,
             "label": schema["label"],
             "description": schema["description"],
-            "configured": required_ok,
+            "configured": required_ok if has_required else any_set,
             "fields": fields_out,
         }
 

@@ -56,8 +56,8 @@ def test_env_manager_preserves_unrelated_lines_and_masks_secrets(tmp_path: Path)
 
 def test_cli_wizard_respects_user_cancel_and_confirm(tmp_path: Path) -> None:
     env_file = tmp_path / ".env"
-    # Cancel flow: configure telegram, then say "n" at final confirm -> no file created
-    answers = iter(["y", "112233", "n", "n", "n", "n"])
+    # Cancel flow: configure telegram, skip email/discord/ntfy/llm, then say "n" at final confirm
+    answers = iter(["y", "112233", "n", "n", "n", "n", "n"])
     secrets = iter(["123456789" + ":" + "cancelled_tok_9999"])
     rc_cancel = run_interactive_init(
         env_path=env_file,
@@ -68,8 +68,8 @@ def test_cli_wizard_respects_user_cancel_and_confirm(tmp_path: Path) -> None:
     assert rc_cancel == 0
     assert not env_file.exists()
 
-    # Confirm flow: configure ntfy, confirm "y" -> file written
-    answers_ok = iter(["n", "n", "n", "y", "my-arisu-topic", "", "y"])
+    # Confirm flow: skip telegram/email/discord, configure ntfy, skip llm, confirm "y"
+    answers_ok = iter(["n", "n", "n", "y", "my-arisu-topic", "", "n", "y"])
     rc_ok = run_interactive_init(
         env_path=env_file,
         input_fn=lambda _p: next(answers_ok),

@@ -1,0 +1,57 @@
+id: ai-radar-digest
+name: "AI-Assisted Release Radar (BYOK Optional + Deterministic Fallback)"
+description: "Scrapes a public URL via Arisu Lens (0 credits), deduplicates via state.json, summarizes with optional BYOK llm.complete (falls back cleanly to deterministic digest if no LLM key is set), and dispatches to Telegram & Email."
+
+trigger:
+  type: cron
+  schedule: "0 8 * * *"
+  timezone: Asia/Jakarta
+
+vars:
+  target_url: "https://github.com/astral-sh/uv/releases"
+  radar_key: "ai-radar:astral-uv"
+  radar_label: "AI Release Radar"
+
+steps:
+  - id: scrape
+    uses: arisu_lens.scrape
+    timeout_s: 30
+    with:
+      url: "{{ vars.target_url }}"
+      max_chars: 6000
+
+  - id: dedup
+    uses: state.dedup
+    stop_if_unchanged: true
+    with:
+      key: "{{ vars.radar_key }}"
+      value: "{{ steps.scrape.output.content_hash }}"
+
+  - id: fallback_digest
+    uses: format.radar_digest
+    with:
+      label: "{{ vars.radar_label }}"
+      title: "{{ steps.scrape.output.title | default('Page Update') }}"
+      url: "{{ steps.scrape.output.url | default(vars.target_url) }}"
+      outline: "{{ steps.scrape.output.outline }}"
+      markdown: "{{ steps.scrape.output.markdown }}"
+
+  - id: summarize
+    uses: llm.complete
+    timeout_s: 45
+    with:
+      optional: true
+      fallback_text: "{{ steps.fallback_digest.output.text }}"
+      system: "Ringkas pembaruan teknis berikut menjadi maksimal 5 poin singkat dan jelas dalam Bahasa Indonesia. Sertakan URL sumber di akhir."
+      prompt: "Judul: {{ steps.scrape.output.title }}\nURL: {{ steps.scrape.output.url }}\n\nKonten:\n{{ steps.scrape.output.markdown | truncate(4000) }}"
+
+  - id: notify
+    uses: notify.multi
+    with:
+      channels:
+        - telegram
+        - email
+      subject: "{{ steps.fallback_digest.output.subject }}"
+      text: "{{ steps.summarize.output.text }}"
+      source_label: "{{ vars.radar_label }}"
+      footer_label: "Arisu Flow v0.2 · BYOK Radar"

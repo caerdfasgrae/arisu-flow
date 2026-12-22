@@ -12,6 +12,7 @@ from typing import Any
 from arisu_flow import __version__
 from arisu_flow.connectors import ConnectorContext, ConnectorRegistry, build_default_registry
 from arisu_flow.connectors.lens import is_arisu_lens_available
+from arisu_flow.connectors.mcp_bridge import discover_mcp_servers
 from arisu_flow.engine import FlowEngine, is_cron_due
 from arisu_flow.schema import (
     extract_referenced_env,
@@ -268,6 +269,12 @@ def run_doctor(
         "email_smtp": sec.has("SMTP_USER") and sec.has("SMTP_PASSWORD"),
         "discord": sec.has("DISCORD_WEBHOOK_URL"),
         "ntfy": sec.has("NTFY_TOPIC"),
+        "llm_byok": (
+            sec.has("GEMINI_API_KEY")
+            or sec.has("LLM_API_KEY")
+            or sec.has("OPENAI_API_KEY")
+            or sec.has("LLM_BASE_URL")
+        ),
     }
 
     return {
@@ -277,6 +284,7 @@ def run_doctor(
         "state_dir": str(sdir),
         "state_dir_writable": writable,
         "arisu_lens_available": is_arisu_lens_available(),
+        "mcp_servers_discovered": sorted(discover_mcp_servers().keys()),
         "connectors_registered": len(reg.list_connectors()),
         "channels_configured": channels,
     }
