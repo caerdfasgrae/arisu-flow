@@ -1,10 +1,11 @@
-"""Arisu Lens v3.1 — 100% Local, Zero-Credit Web & Document Reader, Mapper & Search Engine.
+"""Arisu Lens v3.2 — 100% Local, Zero-Credit, Zero-Account-Quota Web & Document Reader.
 
 Public API (clean, non-overlapping responsibilities):
 - `scrape_url(url)`     : Smart optical router (GitHub raw -> GitHub public API -> HN Algolia ->
-                          YouTube multi-client InnerTube + parallel top comments -> PDF/ArXiv ->
-                          Raw/JSON -> GFM HTML + silent headless Chrome SPA fallback) + ETag cache
-                          + zero-network offset pagination + structured failure taxonomy.
+                          YouTube multi-client InnerTube + parallel top comments + 60s timestamps
+                          -> PDF/ArXiv -> Raw/JSON -> GFM HTML + silent headless Chrome SPA
+                          fallback) + canonical atomic ETag/superset cache + zero-network offset
+                          & section pagination + structured failure taxonomy.
 - `scrape_many(urls)`   : Bounded parallel multi-URL scrape (max 5 URLs via ThreadPoolExecutor).
 - `map_site(url)`       : Zero-credit site discovery (`/llms.txt` -> `/sitemap.xml` -> page links).
 - `search_web(query)`   : Zero-credit web search (Bing RSS primary -> DuckDuckGo HTML fallback).
@@ -13,9 +14,11 @@ Public API (clean, non-overlapping responsibilities):
 from __future__ import annotations
 
 import concurrent.futures
+import contextlib
 import gzip
 import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
@@ -29,6 +32,7 @@ from typing import Any
 
 from arisu_cua.browser.lens_extractors import (
     _BOT_GATE_HOSTS,
+    canonicalize_cache_url,
     classify_lens_failure,
     compute_content_hash,
     detect_captcha_markers,
@@ -61,10 +65,26 @@ from arisu_cua.safety.killswitch import ArisuError
 
 LENS_DEFAULT_TIMEOUT_S = 15.0
 LENS_CACHE_TTL_S = 900.0  # 15 minutes
+LENS_CACHE_PRUNE_THRESHOLD = 150
+LENS_CACHE_MAX_AGE_S = 86400.0  # 24 hours
 LENS_MAX_PDF_BYTES = 15 * 1024 * 1024  # 15 MB safety bound
 LENS_MAX_BATCH_URLS = 5
 LENS_DEFAULT_YT_COMMENTS = 20
 LENS_MAX_YT_COMMENTS = 80
+LENS_MCP_INLINE_MAX_CHARS = 8800
+LENS_MCP_INLINE_MAX_BYTES = 9500
+LENS_BULK_READ_THRESHOLD = 9000
+LENS_BULK_READ_MAX_CHARS = 38000
+LENS_VALID_SECTIONS = frozenset({"all", "transcript", "comments", "meta"})
+_INTERNAL_CACHE_FIELDS = frozenset(
+    {
+        "_full_markdown",
+        "_yt_parts",
+        "_fetched_comments_n",
+        "_last_comments_n",
+        "_comments_exhausted",
+    }
+)
 LENS_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -238,11 +258,14 @@ def _fetch_caption_text_from_tracks(
     tracks: list[dict[str, Any]],
     *,
     preferred_langs: tuple[str, ...],
+    strict_lang_order: bool = False,
     user_agent: str,
     timeout_s: float,
 ) -> tuple[str, list[str], str]:
-    """Fetch and parse a non-empty transcript from captionTracks."""
-    chosen, langs = select_youtube_caption_track(tracks, preferred_langs=preferred_langs)
+    """Fetch and parse a non-empty transcript from captionTracks with periodic 60s timestamps."""
+    chosen, langs = select_youtube_caption_track(
+        tracks, preferred_langs=preferred_langs, strict_lang_order=strict_lang_order
+    )
     if not chosen:
         return "", langs, ""
     base_url = str(chosen.get("baseUrl") or "")
@@ -257,7 +280,9 @@ def _fetch_caption_text_from_tracks(
                 timeout_s=min(timeout_s, 8.0),
                 headers={"User-Agent": user_agent},
             )
-            parsed_cap = parse_youtube_captions(raw_cap)
+            parsed_cap = parse_youtube_captions(
+                raw_cap, include_timestamps=True, interval_s=60
+            )
             if parsed_cap:
                 return parsed_cap, langs, chosen_lang
         except Exception:
@@ -273,10 +298,13 @@ def _fetch_youtube_top_comments(
     initial_token: str | None = None,
     max_comments: int = LENS_DEFAULT_YT_COMMENTS,
     timeout_s: float = 8.0,
-) -> list[dict[str, str]]:
-    """Fetch top YouTube comments via `/youtubei/v1/next` without an API key."""
+) -> tuple[list[dict[str, str]], bool, bool]:
+    """Fetch top YouTube comments via `/youtubei/v1/next` (0 API key, partial-success safe).
+
+    Returns `(comments, is_partial, exhausted)`.
+    """
     if not api_key or max_comments <= 0:
-        return []
+        return [], False, False
     eff_limit = min(max(int(max_comments), 1), LENS_MAX_YT_COMMENTS)
     endpoint = (
         f"https://www.youtube.com/youtubei/v1/next?key={urllib.parse.quote(api_key, safe='')}"
@@ -292,35 +320,95 @@ def _fetch_youtube_top_comments(
         }
     }
     token = initial_token
-    try:
-        if not token:
+    if not token:
+        try:
             init_data = _http_post_json(
                 endpoint,
                 {**ctx, "videoId": video_id},
                 timeout_s=min(timeout_s, 6.0),
             )
             token = extract_youtube_comment_continuation(init_data)
-        if not token:
-            return []
+        except Exception:
+            return [], True, False
+    if not token:
+        return [], False, True
 
-        collected: list[dict[str, str]] = []
-        max_pages = min(4, max(1, (eff_limit + 19) // 20))
-        for _ in range(max_pages):
-            if not token or len(collected) >= eff_limit:
-                break
+    collected: list[dict[str, str]] = []
+    partial = False
+    exhausted = False
+    max_pages = min(4, max(1, (eff_limit + 19) // 20))
+    for _ in range(max_pages):
+        if not token or len(collected) >= eff_limit:
+            break
+        try:
             batch_data = _http_post_json(
                 endpoint,
                 {**ctx, "continuation": token},
                 timeout_s=min(timeout_s, 6.0),
             )
             batch_comments, next_tok = parse_youtube_comments_batch(batch_data)
-            if not batch_comments:
-                break
-            collected.extend(batch_comments)
-            token = next_tok
-        return collected[:eff_limit]
-    except Exception:
-        return []
+        except Exception:
+            partial = True
+            break
+        if not batch_comments:
+            exhausted = True
+            break
+        collected.extend(batch_comments)
+        token = next_tok
+        if not token:
+            exhausted = True
+            break
+    return collected[:eff_limit], partial, exhausted
+
+
+def _render_youtube_markdown(
+    parts: dict[str, Any],
+    *,
+    max_comments: int = LENS_DEFAULT_YT_COMMENTS,
+    section: str = "all",
+) -> tuple[str, int]:
+    """Assemble deterministic YouTube Markdown from cached structured parts."""
+    eff_section = section if section in LENS_VALID_SECTIONS else "all"
+    title = str(parts.get("title") or "YouTube Video")
+    meta_line = str(parts.get("meta_line") or "")
+    url = str(parts.get("url") or "")
+    chapters = parts.get("chapters") or []
+    desc = str(parts.get("description") or "")
+    transcript_text = str(parts.get("transcript") or "")
+    caption_lang = str(parts.get("caption_lang") or "")
+    all_comments = parts.get("comments") or []
+
+    sections: list[str] = [f"# {title}"]
+    if meta_line:
+        sections.append(f"- {meta_line}")
+    if url:
+        sections.append(f"- URL: {url}")
+
+    if eff_section in ("all", "transcript", "meta") and chapters:
+        ch_lines = "\n".join(f"- `{c['time']}` {c['title']}" for c in chapters)
+        sections.append(f"## Chapters\n{ch_lines}")
+
+    if eff_section == "meta" and desc:
+        sections.append(f"## Description\n{desc[:2000]}")
+    elif eff_section == "all" and desc:
+        sections.append(f"## Description\n{desc[:800]}")
+
+    if eff_section in ("all", "transcript") and transcript_text:
+        lang_tag = f" ({caption_lang})" if caption_lang else ""
+        sections.append(f"## Transcript{lang_tag}\n{transcript_text}")
+
+    included_comments = 0
+    if eff_section in ("all", "comments") and max_comments > 0 and all_comments:
+        selected = all_comments[: min(max_comments, len(all_comments))]
+        included_comments = len(selected)
+        c_lines: list[str] = []
+        for cm in selected:
+            likes = cm.get("likes")
+            meta_c = f" ({likes} likes)" if likes and likes != "0" else ""
+            c_lines.append(f"- **{cm['author']}**{meta_c}: {cm['text']}")
+        sections.append(f"## Top Comments ({included_comments})\n" + "\n".join(c_lines))
+
+    return "\n\n".join(sections), included_comments
 
 
 def _try_extract_youtube_markdown(
@@ -332,6 +420,8 @@ def _try_extract_youtube_markdown(
     include_comments: bool = True,
     max_comments: int = LENS_DEFAULT_YT_COMMENTS,
     preferred_langs: tuple[str, ...] = ("en", "id"),
+    strict_lang_order: bool = False,
+    section: str = "all",
 ) -> dict[str, Any] | None:
     """Extract YouTube metadata, chapters, multi-client captions, and parallel top comments."""
     player = extract_json_object_after(page_html, "ytInitialPlayerResponse") or {}
@@ -352,7 +442,6 @@ def _try_extract_youtube_markdown(
     )
 
     def _run_captions() -> tuple[str, list[str], str, dict[str, Any]]:
-        nonlocal player
         caption_langs: list[str] = []
         chosen_lang = ""
         fallback_player: dict[str, Any] = {}
@@ -381,6 +470,7 @@ def _try_extract_youtube_markdown(
                 txt, langs, lang_used = _fetch_caption_text_from_tracks(
                     it_tracks,
                     preferred_langs=preferred_langs,
+                    strict_lang_order=strict_lang_order,
                     user_agent=cua,
                     timeout_s=timeout_s,
                 )
@@ -394,6 +484,7 @@ def _try_extract_youtube_markdown(
             txt, langs, lang_used = _fetch_caption_text_from_tracks(
                 web_tracks,
                 preferred_langs=preferred_langs,
+                strict_lang_order=strict_lang_order,
                 user_agent=LENS_USER_AGENT,
                 timeout_s=timeout_s,
             )
@@ -404,9 +495,9 @@ def _try_extract_youtube_markdown(
 
         return "", caption_langs, chosen_lang, fallback_player
 
-    def _run_comments() -> list[dict[str, str]]:
+    def _run_comments() -> tuple[list[dict[str, str]], bool, bool]:
         if not include_comments or max_comments <= 0 or not api_key:
-            return []
+            return [], False, False
         return _fetch_youtube_top_comments(
             video_id,
             api_key=api_key,
@@ -422,10 +513,10 @@ def _try_extract_youtube_markdown(
             f_cap = pool.submit(_run_captions)
             f_com = pool.submit(_run_comments)
             transcript_text, caption_langs, caption_lang, it_player = f_cap.result()
-            comments = f_com.result()
+            comments, comments_partial, comments_exhausted = f_com.result()
     else:
         transcript_text, caption_langs, caption_lang, it_player = _run_captions()
-        comments = []
+        comments, comments_partial, comments_exhausted = [], False, False
 
     if not player.get("videoDetails") and it_player.get("videoDetails"):
         player = it_player
@@ -452,36 +543,35 @@ def _try_extract_youtube_markdown(
         meta_parts.append(f"Published: {publish_date}")
     meta_line = " | ".join(p for p in meta_parts if p)
 
-    sections = [f"# {title or 'YouTube Video'}"]
-    if meta_line:
-        sections.append(f"- {meta_line}")
-    sections.append(f"- URL: {url}")
-    if chapters:
-        ch_lines = "\n".join(f"- `{c['time']}` {c['title']}" for c in chapters)
-        sections.append(f"## Chapters\n{ch_lines}")
-    if desc:
-        sections.append(f"## Description\n{desc[:1200]}")
-    if comments:
-        c_lines: list[str] = []
-        for cm in comments:
-            meta_c = f" ({cm['likes']} likes)" if cm.get("likes") and cm["likes"] != "0" else ""
-            c_lines.append(f"- **{cm['author']}**{meta_c}: {cm['text']}")
-        sections.append(f"## Top Comments ({len(comments)})\n" + "\n".join(c_lines))
-    if transcript_text:
-        lang_tag = f" ({caption_lang})" if caption_lang else ""
-        sections.append(f"## Transcript{lang_tag}\n{transcript_text}")
+    yt_parts: dict[str, Any] = {
+        "title": title,
+        "meta_line": meta_line,
+        "url": url,
+        "chapters": chapters,
+        "description": desc,
+        "transcript": transcript_text,
+        "caption_lang": caption_lang,
+        "comments": comments,
+    }
+    markdown_full, included_comments = _render_youtube_markdown(
+        yt_parts, max_comments=max_comments if include_comments else 0, section=section
+    )
 
     return {
         "title": title,
-        "markdown": "\n\n".join(sections),
+        "markdown": markdown_full,
         "chapters": chapters,
         "has_transcript": bool(transcript_text),
         "caption_languages": caption_langs,
         "caption_lang": caption_lang or None,
-        "comment_count": len(comments),
+        "comment_count": included_comments,
+        "fetched_comments_n": len(comments),
+        "comments_partial": comments_partial,
+        "comments_exhausted": comments_exhausted,
         "views": views_fmt or None,
         "duration": duration_fmt or None,
         "publish_date": publish_date or None,
+        "_yt_parts": yt_parts,
     }
 
 
@@ -550,14 +640,66 @@ def _cache_read_entry(
         return None, False
 
 
+def _prune_cache_if_needed(cache_dir: Path) -> None:
+    """Opportunistically remove expired cache files when cache exceeds threshold."""
+    try:
+        entries = list(cache_dir.glob("*.json"))
+        if len(entries) <= LENS_CACHE_PRUNE_THRESHOLD:
+            return
+        now = time.time()
+        for fp in entries:
+            try:
+                if now - fp.stat().st_mtime > LENS_CACHE_MAX_AGE_S:
+                    fp.unlink(missing_ok=True)
+            except Exception:
+                continue
+    except Exception:
+        pass
+
+
 def _cache_write(cache_key: str, data: dict[str, Any], *, cache_dir: Path | None = None) -> None:
+    """Atomically write JSON cache entry via temp file + `os.replace`."""
+    tmp_path: Path | None = None
     try:
         cdir = cache_dir or get_lens_cache_dir()
         cdir.mkdir(parents=True, exist_ok=True)
         path = cdir / f"{cache_key}.json"
-        path.write_text(json.dumps(data), encoding="utf-8")
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=cdir,
+            prefix=".tmp_",
+            suffix=".json",
+            delete=False,
+        ) as tmp:
+            tmp.write(json.dumps(data, ensure_ascii=False))
+            tmp_path = Path(tmp.name)
+        os.replace(tmp_path, path)
+        _prune_cache_if_needed(cdir)
     except Exception:
-        pass
+        if tmp_path is not None:
+            with contextlib.suppress(Exception):
+                tmp_path.unlink(missing_ok=True)
+
+
+def build_next_value_prefix(
+    *,
+    is_youtube: bool = False,
+    max_comments: int = LENS_DEFAULT_YT_COMMENTS,
+    section: str = "all",
+    strict_lang_order: bool = False,
+    langs_norm: tuple[str, ...] = ("en", "id"),
+) -> str:
+    """Build deterministic directive prefix for `next_value` / `bulk_read_value` hints."""
+    parts: list[str] = []
+    if is_youtube:
+        if section != "all":
+            parts.append(f"section={section}")
+        if section in ("all", "comments") and max_comments != LENS_DEFAULT_YT_COMMENTS:
+            parts.append(f"comments={max_comments}")
+        if strict_lang_order and langs_norm:
+            parts.append(f"lang={'+'.join(langs_norm)}")
+    return ",".join(parts)
 
 
 def _finalize_sliced_response(
@@ -565,10 +707,15 @@ def _finalize_sliced_response(
     *,
     offset: int = 0,
     max_chars: int = FIRECRAWL_MAX_MARKDOWN_CHARS,
+    next_value_prefix: str = "",
+    compact_continuation: bool = False,
 ) -> dict[str, Any]:
-    """Slice cached or fresh full markdown cleanly without exposing internal `_full_markdown`."""
+    """Slice cached or fresh full markdown cleanly with ready-to-use continuation directives."""
     out = dict(entry)
     full_md = str(out.pop("_full_markdown", None) or out.get("markdown") or "")
+    for internal_key in _INTERNAL_CACHE_FIELDS:
+        out.pop(internal_key, None)
+
     eff_offset = max(0, int(offset))
     eff_max = max(500, min(int(max_chars), 40000))
     sliced = full_md[eff_offset : eff_offset + eff_max]
@@ -579,10 +726,26 @@ def _finalize_sliced_response(
     out["returned_chars"] = len(sliced)
     out["remaining_chars"] = remaining
     out["truncated"] = remaining > 0
+
     if remaining > 0:
-        out["next_offset"] = eff_offset + len(sliced)
+        next_off = eff_offset + len(sliced)
+        out["next_offset"] = next_off
+        next_val = (
+            f"{next_value_prefix},offset={next_off}" if next_value_prefix else f"offset={next_off}"
+        )
+        out["next_value"] = next_val
+        if remaining > LENS_BULK_READ_THRESHOLD:
+            out["bulk_read_value"] = f"{next_val},max_chars={LENS_BULK_READ_MAX_CHARS}"
+        else:
+            out.pop("bulk_read_value", None)
     else:
         out.pop("next_offset", None)
+        out.pop("next_value", None)
+        out.pop("bulk_read_value", None)
+
+    if compact_continuation and eff_offset > 0:
+        for repeated_key in ("links", "caption_languages", "outline", "chapters"):
+            out.pop(repeated_key, None)
     return out
 
 
@@ -606,14 +769,18 @@ def _try_github_raw(
 
 def _try_github_api(
     target_url: str, *, timeout_s: float
-) -> tuple[str, str, int] | None:
-    """Try resolving GitHub Releases, Issues, or PRs via public JSON API (zero chrome noise)."""
+) -> tuple[str, str, int, bool] | None:
+    """Try resolving GitHub Releases, Issues, or PRs via public unauthenticated JSON API.
+
+    Never reads user credentials or consumes personal account quota.
+    Returns `(title, markdown, status, rate_limited)` or `None` if route does not apply.
+    """
     kind, api_url, comments_url = parse_github_api_route(target_url)
     if kind == "none":
         return None
     gh_headers = {
         "Accept": "application/vnd.github+json",
-        "User-Agent": "arisu-lens/3.1",
+        "User-Agent": "arisu-lens/3.2",
     }
     try:
         raw_text, status, _ = _http_get(api_url, timeout_s=min(timeout_s, 8.0), headers=gh_headers)
@@ -635,7 +802,11 @@ def _try_github_api(
         title, md = format_github_api_markdown(
             kind, payload, comments=comments_payload, source_url=target_url
         )
-        return title, md, status
+        return title, md, status, False
+    except LensError as exc:
+        if exc.code in ("LENS_HTTP_403", "LENS_HTTP_429"):
+            return "", "", 403, True
+        return None
     except Exception:
         return None
 
@@ -681,25 +852,98 @@ def scrape_url(
     offset: int = 0,
     include_comments: bool = True,
     max_comments: int = LENS_DEFAULT_YT_COMMENTS,
+    comments_explicit: bool = False,
     preferred_langs: tuple[str, ...] = ("en", "id"),
+    strict_lang_order: bool = False,
+    section: str = "all",
+    refresh: bool = False,
+    compact_continuation: bool = False,
     cache_ttl_s: float = LENS_CACHE_TTL_S,
     cache_dir: Path | None = None,
     auto_spa_fallback: bool = True,
 ) -> dict[str, Any]:
-    """Scrape a public URL cleanly via Arisu Lens v3.1 smart optical router (0 credits)."""
+    """Scrape a public URL cleanly via Arisu Lens v3.2 smart optical router (0 credits)."""
     target_url = _normalize_url(url)
     langs_norm = tuple(str(x).strip().lower() for x in preferred_langs if str(x).strip()) or (
         "en",
         "id",
     )
     eff_comments = min(max(int(max_comments), 0), LENS_MAX_YT_COMMENTS) if include_comments else 0
+    eff_section = section if section in LENS_VALID_SECTIONS else "all"
+    yt_id_req = extract_youtube_video_id(target_url)
+    canon_url = canonicalize_cache_url(target_url)
 
-    cache_key = hashlib.sha256(
-        f"scrape:v31:{target_url}:{only_main_content}:{eff_comments}:{','.join(langs_norm)}".encode()
-    ).hexdigest()[:24]
-    cached_entry, is_fresh = _cache_read_entry(cache_key, ttl_s=cache_ttl_s, cache_dir=cache_dir)
+    if yt_id_req:
+        cache_key = hashlib.sha256(
+            f"scrape:v32:{canon_url}:{','.join(langs_norm)}:{int(strict_lang_order)}".encode()
+        ).hexdigest()[:24]
+    else:
+        cache_key = hashlib.sha256(
+            f"scrape:v32:{canon_url}:{only_main_content}".encode()
+        ).hexdigest()[:24]
+
+    read_ttl = 0.0 if refresh else cache_ttl_s
+    cached_entry, is_fresh = _cache_read_entry(cache_key, ttl_s=read_ttl, cache_dir=cache_dir)
+
     if is_fresh and cached_entry is not None:
-        return _finalize_sliced_response(cached_entry, offset=offset, max_chars=max_chars)
+        if yt_id_req and isinstance(cached_entry.get("_yt_parts"), dict):
+            fetched_n = int(cached_entry.get("_fetched_comments_n", 0))
+            last_n = int(cached_entry.get("_last_comments_n", fetched_n))
+            exhausted = bool(cached_entry.get("_comments_exhausted", False))
+            if comments_explicit:
+                resolved_comments = eff_comments
+            elif offset > 0:
+                resolved_comments = last_n
+            elif eff_section == "comments":
+                resolved_comments = max(eff_comments, last_n)
+            else:
+                resolved_comments = eff_comments
+
+            can_serve = (
+                (not comments_explicit and offset > 0)
+                or eff_section in ("transcript", "meta")
+                or resolved_comments <= fetched_n
+                or exhausted
+            )
+            if can_serve:
+                rendered_md, included_c = _render_youtube_markdown(
+                    cached_entry["_yt_parts"],
+                    max_comments=resolved_comments,
+                    section=eff_section,
+                )
+                hit_entry = dict(cached_entry)
+                hit_entry["cache_hit"] = True
+                hit_entry["comment_count"] = included_c
+                hit_entry["section"] = eff_section
+                hit_entry["outline"] = extract_markdown_outline(rendered_md)
+                hit_entry["content_hash"] = compute_content_hash(rendered_md)
+                hit_entry["_full_markdown"] = rendered_md
+                if (
+                    comments_explicit or (offset == 0 and eff_section == "all")
+                ) and last_n != resolved_comments:
+                    cached_entry["_last_comments_n"] = resolved_comments
+                    _cache_write(cache_key, cached_entry, cache_dir=cache_dir)
+                nv_prefix = build_next_value_prefix(
+                    is_youtube=True,
+                    max_comments=resolved_comments,
+                    section=eff_section,
+                    strict_lang_order=strict_lang_order,
+                    langs_norm=langs_norm,
+                )
+                return _finalize_sliced_response(
+                    hit_entry,
+                    offset=offset,
+                    max_chars=max_chars,
+                    next_value_prefix=nv_prefix,
+                    compact_continuation=compact_continuation,
+                )
+        else:
+            return _finalize_sliced_response(
+                cached_entry,
+                offset=offset,
+                max_chars=max_chars,
+                compact_continuation=compact_continuation,
+            )
 
     # Optical Shortcut 1A: GitHub file/repo -> raw.githubusercontent.com
     gh_hit = _try_github_raw(target_url, timeout_s=timeout_s)
@@ -721,28 +965,40 @@ def scrape_url(
             "_full_markdown": raw_md,
         }
         _cache_write(cache_key, out_gh, cache_dir=cache_dir)
-        return _finalize_sliced_response(out_gh, offset=offset, max_chars=max_chars)
+        return _finalize_sliced_response(
+            out_gh,
+            offset=offset,
+            max_chars=max_chars,
+            compact_continuation=compact_continuation,
+        )
 
-    # Optical Shortcut 1B: GitHub Releases / Issues / PRs -> api.github.com
+    # Optical Shortcut 1B: GitHub Releases / Issues / PRs -> public unauthenticated api.github.com
+    gh_api_rate_limited = False
     gh_api_hit = _try_github_api(target_url, timeout_s=timeout_s)
     if gh_api_hit is not None:
-        title, md_full, status_code = gh_api_hit
-        out_gh_api: dict[str, Any] = {
-            "ok": True,
-            "engine": "arisu_lens",
-            "mode": "lens_github_api",
-            "credits_used": 0,
-            "cache_hit": False,
-            "url": target_url,
-            "title": title,
-            "outline": extract_markdown_outline(md_full),
-            "links": [],
-            "content_hash": compute_content_hash(md_full),
-            "status_code": status_code,
-            "_full_markdown": md_full,
-        }
-        _cache_write(cache_key, out_gh_api, cache_dir=cache_dir)
-        return _finalize_sliced_response(out_gh_api, offset=offset, max_chars=max_chars)
+        title, md_full, status_code, gh_api_rate_limited = gh_api_hit
+        if not gh_api_rate_limited and md_full:
+            out_gh_api: dict[str, Any] = {
+                "ok": True,
+                "engine": "arisu_lens",
+                "mode": "lens_github_api",
+                "credits_used": 0,
+                "cache_hit": False,
+                "url": target_url,
+                "title": title,
+                "outline": extract_markdown_outline(md_full),
+                "links": [],
+                "content_hash": compute_content_hash(md_full),
+                "status_code": status_code,
+                "_full_markdown": md_full,
+            }
+            _cache_write(cache_key, out_gh_api, cache_dir=cache_dir)
+            return _finalize_sliced_response(
+                out_gh_api,
+                offset=offset,
+                max_chars=max_chars,
+                compact_continuation=compact_continuation,
+            )
 
     # Optical Shortcut 1C: Hacker News Item -> Algolia Public API
     hn_hit = _try_hn_algolia(target_url, timeout_s=timeout_s, max_comments=max(eff_comments, 20))
@@ -763,11 +1019,18 @@ def scrape_url(
             "_full_markdown": md_full,
         }
         _cache_write(cache_key, out_hn, cache_dir=cache_dir)
-        return _finalize_sliced_response(out_hn, offset=offset, max_chars=max_chars)
+        return _finalize_sliced_response(
+            out_hn,
+            offset=offset,
+            max_chars=max_chars,
+            compact_continuation=compact_continuation,
+        )
 
     cond_headers: dict[str, str] = {}
-    if cached_entry and cached_entry.get("_etag"):
+    if cached_entry and cached_entry.get("_etag") and not refresh:
         cond_headers["If-None-Match"] = str(cached_entry["_etag"])
+    if yt_id_req:
+        cond_headers["Cookie"] = "SOCS=CAI"
 
     raw_bytes = b""
     raw_html = ""
@@ -792,7 +1055,12 @@ def scrape_url(
                 cached_entry["cache_hit"] = True
                 cached_entry["revalidated_304"] = True
                 _cache_write(cache_key, cached_entry, cache_dir=cache_dir)
-                return _finalize_sliced_response(cached_entry, offset=offset, max_chars=max_chars)
+                return _finalize_sliced_response(
+                    cached_entry,
+                    offset=offset,
+                    max_chars=max_chars,
+                    compact_continuation=compact_continuation,
+                )
             raw_bytes = fetched["bytes"]
             content_type = str(fetched["content_type"])
             final_url = str(fetched["final_url"])
@@ -865,7 +1133,12 @@ def scrape_url(
             out_pdf["_etag"] = etag
         if not scanned_pdf:
             _cache_write(cache_key, out_pdf, cache_dir=cache_dir)
-        return _finalize_sliced_response(out_pdf, offset=offset, max_chars=max_chars)
+        return _finalize_sliced_response(
+            out_pdf,
+            offset=offset,
+            max_chars=max_chars,
+            compact_continuation=compact_continuation,
+        )
 
     # Optical Shortcut 3: Raw Markdown / Plain Text / JSON / llms.txt (zero HTML mangling)
     is_raw_text = any(
@@ -890,19 +1163,27 @@ def scrape_url(
         if etag:
             out_raw["_etag"] = etag
         _cache_write(cache_key, out_raw, cache_dir=cache_dir)
-        return _finalize_sliced_response(out_raw, offset=offset, max_chars=max_chars)
+        return _finalize_sliced_response(
+            out_raw,
+            offset=offset,
+            max_chars=max_chars,
+            compact_continuation=compact_continuation,
+        )
 
-    # Optical Shortcut 4: YouTube Lens v3.1 (Multi-client InnerTube + Parallel Top Comments)
-    yt_id = extract_youtube_video_id(final_url)
+    # Optical Shortcut 4: YouTube Lens v3.2 (Multi-client InnerTube + Parallel Top Comments)
+    yt_id = extract_youtube_video_id(final_url) or yt_id_req
+    yt_fetch_comments = eff_comments if eff_section in ("all", "comments") else 0
     yt_data = (
         _try_extract_youtube_markdown(
             raw_html,
             final_url,
             yt_id,
             timeout_s=timeout_s,
-            include_comments=eff_comments > 0,
-            max_comments=eff_comments,
+            include_comments=yt_fetch_comments > 0,
+            max_comments=yt_fetch_comments,
             preferred_langs=langs_norm,
+            strict_lang_order=strict_lang_order,
+            section=eff_section,
         )
         if (yt_id and raw_html)
         else None
@@ -911,6 +1192,7 @@ def scrape_url(
     links: list[dict[str, str]] = []
     extra_meta: dict[str, Any] = {}
     yt_missing_transcript = False
+    nv_prefix = ""
 
     if yt_data is not None:
         title = yt_data["title"]
@@ -919,6 +1201,9 @@ def scrape_url(
         extractor = "lens_youtube"
         extra_meta["has_transcript"] = yt_data["has_transcript"]
         extra_meta["comment_count"] = yt_data["comment_count"]
+        extra_meta["section"] = eff_section
+        if yt_data.get("comments_partial"):
+            extra_meta["comments_partial"] = True
         if yt_data.get("caption_languages"):
             extra_meta["caption_languages"] = yt_data["caption_languages"]
         if yt_data.get("caption_lang"):
@@ -926,7 +1211,18 @@ def scrape_url(
         for k in ("views", "duration", "publish_date", "chapters"):
             if yt_data.get(k):
                 extra_meta[k] = yt_data[k]
+        extra_meta["_yt_parts"] = yt_data["_yt_parts"]
+        extra_meta["_fetched_comments_n"] = yt_data["fetched_comments_n"]
+        extra_meta["_last_comments_n"] = yt_data["comment_count"]
+        extra_meta["_comments_exhausted"] = yt_data["comments_exhausted"]
         yt_missing_transcript = not yt_data["has_transcript"]
+        nv_prefix = build_next_value_prefix(
+            is_youtube=True,
+            max_comments=yt_fetch_comments,
+            section=eff_section,
+            strict_lang_order=strict_lang_order,
+            langs_norm=langs_norm,
+        )
     else:
         parsed = (
             html_to_markdown(raw_html, base_url=final_url, only_main_content=only_main_content)
@@ -938,6 +1234,8 @@ def scrape_url(
         outline = parsed.get("outline", [])
         links = parsed.get("links", [])
         extractor = "lens_http_markdown"
+        if gh_api_rate_limited:
+            extra_meta["github_api_rate_limited"] = True
 
         # Enrich ArXiv /abs/ pages with direct /html/ and /pdf/ links
         arxiv_id = extract_arxiv_id(final_url)
@@ -1048,7 +1346,13 @@ def scrape_url(
     # Guard against cache poisoning: only write 15m cache for healthy extractions
     if not captcha_detected and not failure_class:
         _cache_write(cache_key, out, cache_dir=cache_dir)
-    return _finalize_sliced_response(out, offset=offset, max_chars=max_chars)
+    return _finalize_sliced_response(
+        out,
+        offset=offset,
+        max_chars=max_chars,
+        next_value_prefix=nv_prefix,
+        compact_continuation=compact_continuation,
+    )
 
 
 def scrape_many(
@@ -1060,29 +1364,43 @@ def scrape_many(
     auto_spa_fallback: bool = False,
     cache_ttl_s: float = LENS_CACHE_TTL_S,
     cache_dir: Path | None = None,
+    per_url_options: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Bounded parallel scrape of up to 5 URLs via stdlib ThreadPoolExecutor (0 credits)."""
-    clean_urls = [_normalize_url(u) for u in urls if str(u or "").strip()][:LENS_MAX_BATCH_URLS]
-    if not clean_urls:
+    paired: list[tuple[str, dict[str, Any]]] = []
+    for idx, raw_u in enumerate(urls):
+        if not str(raw_u or "").strip():
+            continue
+        opts = (
+            dict(per_url_options[idx])
+            if per_url_options and idx < len(per_url_options) and per_url_options[idx]
+            else {}
+        )
+        paired.append((_normalize_url(raw_u), opts))
+        if len(paired) >= LENS_MAX_BATCH_URLS:
+            break
+    if not paired:
         raise LensError("scrape_many requires at least one URL", code="LENS_INVALID_URL")
     eff_max_chars = int(max_chars) if max_chars is not None else int(max_chars_each)
 
-    def _run_one(target: str) -> dict[str, Any]:
+    def _run_one(item: tuple[str, dict[str, Any]]) -> dict[str, Any]:
+        target, opts = item
         try:
-            return scrape_url(
-                target,
-                timeout_s=timeout_s,
-                max_chars=eff_max_chars,
-                auto_spa_fallback=auto_spa_fallback,
-                cache_ttl_s=cache_ttl_s,
-                cache_dir=cache_dir,
-            )
+            call_kwargs: dict[str, Any] = {
+                "timeout_s": timeout_s,
+                "max_chars": eff_max_chars,
+                "auto_spa_fallback": auto_spa_fallback,
+                "cache_ttl_s": cache_ttl_s,
+                "cache_dir": cache_dir,
+            }
+            call_kwargs.update(opts)
+            return scrape_url(target, **call_kwargs)
         except Exception as exc:
             return {"ok": False, "url": target, "error": str(exc)}
 
     results: list[dict[str, Any]] = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(clean_urls))) as pool:
-        results = list(pool.map(_run_one, clean_urls))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(paired))) as pool:
+        results = list(pool.map(_run_one, paired))
 
     return {
         "ok": any(r.get("ok") for r in results),

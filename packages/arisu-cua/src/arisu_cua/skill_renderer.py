@@ -53,18 +53,18 @@ def _render_firecrawl_tier_antigravity(mode: FirecrawlMode) -> str:
         return ""
     if mode == "lens":
         return (
-            "- **Tier 1B — Web & Document Fast-Lane (`Arisu Lens v3.1` — 100% Local, 0 Credits):** "
+            "- **Tier 1B — Web & Document Fast-Lane (`Arisu Lens v3.2` — 100% Local, 0 Credits, 0 User Account Quota):** "
             "Untuk membaca/merangkum halaman web publik, GitHub file/repo/releases/issues/PRs, "
             "Hacker News, ArXiv/PDF web, JSON/`llms.txt`, JS-SPA, atau YouTube (transkrip "
-            "multi-client InnerTube + chapters + 20 komentar teratas paralel) tanpa kredit API, "
-            'gunakan `arisu_cu_browser_action(action="scrape", url=...)` (opsi `value`: '
-            '`"comments=50"`, `"comments=0"`, `"offset=12000"`, `"lang=id"` untuk lanjut baca '
-            "chunk cache 0-network), "
-            '`arisu_cu_browser_action(action="map", url=..., text=...)` (discover URL docs via '
-            "`/llms.txt` & `/sitemap.xml`), "
-            '`arisu_cu_browser_action(action="search", text=...)`, atau '
-            '`action="batch"` dengan `op="scrape"` (hingga 5 URL paralel; semua mematuhi '
-            "`policy.json` denylist + 15m ETag cache). "
+            "multi-client InnerTube bertimestamp 60d + chapters + 20 komentar teratas paralel) "
+            "tanpa kredit API, gunakan `arisu_cu_browser_action(action=\"scrape\", url=...)` "
+            '(opsi `value`: `"comments=50"`, `"comments=0"`, `"section=transcript"`, '
+            '`"section=comments"`, `"lang=id"`, `"refresh=1"`). Respons default muat inline (<10 KB); '
+            "bila `truncated: true`, teruskan langsung nilai `next_value` (0-network cache hit ~4 ms), "
+            "atau pakai `bulk_read_value` (`max_chars=38000`) bila dokumen sangat panjang (>17 KB). "
+            'Gunakan juga `action="map"` (`/llms.txt` & `/sitemap.xml`), `action="search"`, atau '
+            '`action="batch"` dengan `op="scrape"` (hingga 5 URL paralel + `value` per-step; semua '
+            "mematuhi `policy.json` denylist + 15m canonical cache). "
             "Bila respons menyertakan `recommended_next_lane`, ikuti langsung dalam 1 hop "
             "(`browser_subagent`, `cdp_persistent_profile`, atau `ask_human_captcha` — jangan "
             "membuang turn probing CLI seperti `yt-dlp` dan jangan pernah bypass CAPTCHA).\n"
@@ -158,7 +158,7 @@ name: arisu-computer-use
 description: Use whenever the user shares a public URL (web page, docs, GitHub repo/file, web PDF, or YouTube video/Shorts) to read, summarize, map, or extract content locally at 0 credits via Arisu Lens, OR invokes /arisu-computer-use to observe, click, type, scroll, automate Chrome CDP, or control native Windows/Linux desktop apps using the arisu-cua MCP server.
 ---
 
-# Arisu Computer Use SOP (Accuracy-First Smart Switch, Arisu Lens v2 & Fast Batch — v2.4)
+# Arisu Computer Use SOP (Accuracy-First Smart Switch, Arisu Lens v3.2 & Fast Batch)
 
 ## 0. Priority Hierarchy (MANDATORY)
 1. **Accuracy & User Confirmation First (Zero-Rework Speed):** Confirm ambiguous user intent before mutating UI/data, inspect actual UIA/DOM state before clicking, and respect all `policy.json` & HUD `[✓ IZINKAN]` guardrails. Operating the right button, API, or workflow accurately on the first try minimizes risk **and** is the fastest path end-to-end (eliminates retries and wasted turns).
@@ -185,7 +185,7 @@ Model di Antigravity memilih lane terbaik secara kontekstual (terintegrasi, buka
    - Whenever an image IS offloaded (`[Resource offloaded to file:///.../media_0.webp]`), ALWAYS call `read_file` on that path before choosing visual coordinates.
 {worker_rule}
 4. **Strict `expected_window` Lock & Integrity Check:** Always pass `expected_window` to `arisu_cu_keyboard_action` (required), `arisu_cu_mouse_action`, and `arisu_cu_batch_actions`. For allowlisted apps (`notepad`, `calc`, `mspaint`, `explorer`), call `arisu_cu_window_action(action="launch", ...)`. Check `warnings` and `is_elevated` / `integrity_rid` in `get_system_context`.
-5. **Context Hygiene Tip:** Screenshots accumulate tokens across turns. Prefer Arisu Lens `scrape`/`search` (with `value="offset=..."` cache pagination for long docs), `verify_mode="uia"`, `action="batch"`, and CDP DOM snapshots; suggest `/compact` or a New Conversation if latency rises.
+5. **Context Hygiene Tip:** Screenshots accumulate tokens across turns. Prefer Arisu Lens `scrape`/`search` (follow `next_value` / `bulk_read_value` cache pagination for long docs), `verify_mode="uia"`, `action="batch"`, and CDP DOM snapshots; suggest `/compact` or a New Conversation if latency rises.
 
 ## 3. Authoritative 11-Tool Cheat-Sheet (`ServerName="arisu-computer-use_arisu-cua"`)
 Do **NOT** read the per-tool `.json` schema files; this cheat-sheet is complete and authoritative.

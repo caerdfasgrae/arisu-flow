@@ -286,6 +286,22 @@ class _HtmlToMarkdownParser(HTMLParser):
         elif t == "p":
             self._emit("\n")
 
+    def _needs_inline_space(self) -> bool:
+        if self._heading_level > 0:
+            buf = self._heading_buf
+        elif self._link_href is not None:
+            buf = self._link_buf
+        elif self._current_cell is not None:
+            buf = self._current_cell
+        else:
+            buf = self._out
+        if not buf:
+            return False
+        tail = buf[-1]
+        if not tail:
+            return False
+        return tail[-1] not in (" ", "\n", "\t", "`", "(", "[")
+
     def handle_data(self, data: str) -> None:
         if self._in_title:
             self.title += data
@@ -298,6 +314,8 @@ class _HtmlToMarkdownParser(HTMLParser):
             cleaned = re.sub(r"[ \t\r\n]+", " ", data)
             if cleaned.strip():
                 self._emit(cleaned)
+            elif cleaned == " " and self._needs_inline_space():
+                self._emit(" ")
 
     def get_markdown(self) -> str:
         raw = "".join(self._out)
@@ -465,33 +483,138 @@ def extract_youtube_chapters(description: str) -> list[dict[str, str]]:
     return chapters
 
 
-def parse_youtube_captions(raw_payload: str) -> str:
-    """Parse YouTube caption payload in either `fmt=json3` or XML `timedtext` format."""
+_TRACKING_QUERY_PARAMS = frozenset(
+    {
+        "si",
+        "fbclid",
+        "gclid",
+        "mc_cid",
+        "mc_eid",
+        "feature",
+        "ref_src",
+        "ref_url",
+        "pp",
+        "spm",
+        "igshid",
+    }
+)
+
+
+def canonicalize_cache_url(url: str) -> str:
+    """Return a canonical cache identifier deduplicating YouTube mirrors and tracking params."""
+    yt_id = extract_youtube_video_id(url)
+    if yt_id:
+        return f"yt:{yt_id}"
+    parsed = urllib.parse.urlparse(url)
+    scheme = (parsed.scheme or "https").lower()
+    netloc = (parsed.netloc or "").lower()
+    path = parsed.path or "/"
+    if path != "/" and path.endswith("/"):
+        path = path.rstrip("/")
+    kept_pairs: list[tuple[str, str]] = []
+    for k, v in urllib.parse.parse_qsl(parsed.query, keep_blank_values=False):
+        kl = k.lower()
+        if kl.startswith("utm_") or kl in _TRACKING_QUERY_PARAMS:
+            continue
+        kept_pairs.append((k, v))
+    kept_pairs.sort()
+    query = urllib.parse.urlencode(kept_pairs, doseq=True)
+    return urllib.parse.urlunparse((scheme, netloc, path, "", query, ""))
+
+
+def parse_youtube_captions(
+    raw_payload: str,
+    *,
+    include_timestamps: bool = False,
+    interval_s: int = 60,
+) -> str:
+    """Parse YouTube caption payload (`fmt=json3` or XML `timedtext`) with optional timestamps."""
     text = (raw_payload or "").strip()
     if not text:
         return ""
+    step_s = max(15, int(interval_s))
+
+    def _fmt_ts(sec: int) -> str:
+        return format_duration_hms(sec) or "0:00"
+
     if text.startswith("{"):
         try:
             data = json.loads(text)
-            parts: list[str] = []
+            if not include_timestamps:
+                parts: list[str] = []
+                for ev in data.get("events") or []:
+                    segs = ev.get("segs")
+                    if not isinstance(segs, list):
+                        continue
+                    chunk = "".join(
+                        str(s.get("utf8") or "") for s in segs if isinstance(s, dict)
+                    )
+                    chunk = " ".join(chunk.split()).strip()
+                    if chunk:
+                        parts.append(chunk)
+                return " ".join(parts)
+
+            blocks: list[str] = []
+            cur_words: list[str] = []
+            cur_label: str | None = None
+            last_mark_s: int = -step_s
             for ev in data.get("events") or []:
                 segs = ev.get("segs")
                 if not isinstance(segs, list):
                     continue
                 chunk = "".join(str(s.get("utf8") or "") for s in segs if isinstance(s, dict))
                 chunk = " ".join(chunk.split()).strip()
-                if chunk:
-                    parts.append(chunk)
-            return " ".join(parts)
+                if not chunk:
+                    continue
+                t_ms = ev.get("tStartMs")
+                sec = int(t_ms) // 1000 if isinstance(t_ms, int | float) and t_ms >= 0 else None
+                if sec is not None and (cur_label is None or sec - last_mark_s >= step_s):
+                    if cur_words:
+                        prefix = f"[{cur_label}] " if cur_label else ""
+                        blocks.append(prefix + " ".join(cur_words))
+                        cur_words = []
+                    cur_label = _fmt_ts(sec)
+                    last_mark_s = sec
+                cur_words.append(chunk)
+            if cur_words:
+                prefix = f"[{cur_label}] " if cur_label else ""
+                blocks.append(prefix + " ".join(cur_words))
+            return "\n\n".join(blocks)
         except Exception:
             return ""
     try:
         root = ET.fromstring(text)
-        parts = [
-            html.unescape("".join(el.itertext())).strip()
-            for el in root.findall(".//text")
-        ]
-        return " ".join(p for p in parts if p)
+        if not include_timestamps:
+            parts = [
+                html.unescape("".join(el.itertext())).strip()
+                for el in root.findall(".//text")
+            ]
+            return " ".join(p for p in parts if p)
+        blocks = []
+        cur_words = []
+        cur_label = None
+        last_mark_s = -step_s
+        for el in root.findall(".//text"):
+            chunk = " ".join(html.unescape("".join(el.itertext())).split()).strip()
+            if not chunk:
+                continue
+            raw_start = el.attrib.get("start")
+            try:
+                sec = int(float(raw_start)) if raw_start is not None else None
+            except ValueError:
+                sec = None
+            if sec is not None and (cur_label is None or sec - last_mark_s >= step_s):
+                if cur_words:
+                    prefix = f"[{cur_label}] " if cur_label else ""
+                    blocks.append(prefix + " ".join(cur_words))
+                    cur_words = []
+                cur_label = _fmt_ts(sec)
+                last_mark_s = sec
+            cur_words.append(chunk)
+        if cur_words:
+            prefix = f"[{cur_label}] " if cur_label else ""
+            blocks.append(prefix + " ".join(cur_words))
+        return "\n\n".join(blocks)
     except Exception:
         return ""
 
@@ -626,8 +749,10 @@ def format_compact_int(value: int | str | None) -> str:
 def select_youtube_caption_track(
     tracks: list[dict[str, Any]],
     preferred_langs: tuple[str, ...] = ("en", "id"),
+    *,
+    strict_lang_order: bool = False,
 ) -> tuple[dict[str, Any] | None, list[str]]:
-    """Select the highest-quality caption track, preferring manual tracks over ASR."""
+    """Select the highest-quality caption track, respecting explicit language requests."""
     valid = [t for t in (tracks or []) if isinstance(t, dict) and t.get("baseUrl")]
     langs: list[str] = []
     for t in valid:
@@ -648,12 +773,24 @@ def select_youtube_caption_track(
             if str(t.get("kind") or "").lower() != "asr" and _lang_match(t, lang):
                 return t, langs
 
-    # 2. Any manual (non-ASR) track (preserves native language on non-EN/ID videos)
+    if strict_lang_order:
+        # 2a. Explicit language requested: match ASR in requested language before other languages
+        for lang in preferred_langs:
+            for t in valid:
+                if _lang_match(t, lang):
+                    return t, langs
+        # 3a. Any manual track fallback
+        for t in valid:
+            if str(t.get("kind") or "").lower() != "asr":
+                return t, langs
+        return valid[0], langs
+
+    # 2b. Default mode: any manual (non-ASR) track (preserves native language on non-EN/ID videos)
     for t in valid:
         if str(t.get("kind") or "").lower() != "asr":
             return t, langs
 
-    # 3. ASR track in preferred_langs order
+    # 3b. ASR track in preferred_langs order
     for lang in preferred_langs:
         for t in valid:
             if _lang_match(t, lang):

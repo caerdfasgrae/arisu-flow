@@ -413,3 +413,278 @@ def test_lens_v31_github_api_hn_arxiv_scanned_pdf_and_offset_cache(
         "offset": 12000,
         "preferred_langs": ("id", "en"),
     }
+    opts_v32 = server._parse_lens_scrape_options("section=comments,refresh=1")
+    assert opts_v32 == {"section": "comments", "refresh": True}
+
+
+def test_lens_v32_extractors_spacing_timestamps_lang_and_canonical_url() -> None:
+    # 1. Inline HTML tag spacing preserved (no word-gluing across inline tags)
+    sample = "<p>Use <code>foo</code> and <a href='https://a.com'>bar</a> <b>now</b>.</p>"
+    md = lens_extractors.html_to_markdown(sample)["markdown"]
+    assert md == "Use `foo` and [bar](https://a.com) now."
+
+    # 2. Periodic 60s timestamps on JSON3 captions (opt-in keeps legacy default intact)
+    json3_ts = json.dumps(
+        {
+            "events": [
+                {"tStartMs": 0, "segs": [{"utf8": "Intro line."}]},
+                {"tStartMs": 25000, "segs": [{"utf8": "Still minute zero."}]},
+                {"tStartMs": 62000, "segs": [{"utf8": "Minute one starts."}]},
+                {"tStartMs": 125000, "segs": [{"utf8": "Minute two starts."}]},
+            ]
+        }
+    )
+    ts_out = lens_extractors.parse_youtube_captions(
+        json3_ts, include_timestamps=True, interval_s=60
+    )
+    assert "[0:00] Intro line. Still minute zero." in ts_out
+    assert "[1:02] Minute one starts." in ts_out
+    assert "[2:05] Minute two starts." in ts_out
+
+    # 3. Explicit lang=id prefers id ASR over unrelated en manual track
+    tracks = [
+        {"languageCode": "en", "baseUrl": "https://example.com/en-manual"},
+        {"languageCode": "id", "kind": "asr", "baseUrl": "https://example.com/id-asr"},
+    ]
+    strict_chosen, _ = lens_extractors.select_youtube_caption_track(
+        tracks, ("id",), strict_lang_order=True
+    )
+    assert strict_chosen is not None and strict_chosen["languageCode"] == "id"
+
+    # 4. Canonical URL deduplicates YouTube mirrors & tracking params
+    c1 = lens_extractors.canonicalize_cache_url(
+        "https://youtu.be/M7znDYBC70o?si=abc123&t=42"
+    )
+    c2 = lens_extractors.canonicalize_cache_url(
+        "https://m.youtube.com/watch?v=M7znDYBC70o&feature=share"
+    )
+    assert c1 == c2 == "yt:M7znDYBC70o"
+    u1 = lens_extractors.canonicalize_cache_url(
+        "https://docs.example.com/guide/?utm_source=x&page=2#top"
+    )
+    u2 = lens_extractors.canonicalize_cache_url("https://docs.example.com/guide?page=2")
+    assert u1 == u2
+
+
+def test_lens_v32_youtube_superset_cache_partial_comments_and_mcp_inline_budget(
+    monkeypatch, tmp_path: Path
+) -> None:
+    watch_html = (
+        '<script>ytcfg.set({"INNERTUBE_API_KEY":"AIzaFakeKey123",'
+        '"INNERTUBE_CLIENT_VERSION":"2.20261222.00.00"});</script>'
+        '<script>var ytInitialPlayerResponse = {"videoDetails":{"title":"Deep Dive 🔥",'
+        '"author":"CodeLab","viewCount":"50000","lengthSeconds":"600",'
+        '"shortDescription":"Video overview text."},'
+        '"microformat":{"playerMicroformatRenderer":{"publishDate":"2026-12-20"}},'
+        '"captions":{"playerCaptionsTracklistRenderer":{"captionTracks":[]}}};</script>'
+    )
+    long_transcript = " ".join(f"Segment {i} discussing architecture." for i in range(280))
+    json3_body = json.dumps(
+        {
+            "events": [
+                {"tStartMs": 0, "segs": [{"utf8": long_transcript[:5000]}]},
+                {"tStartMs": 65000, "segs": [{"utf8": long_transcript[5000:]}]},
+            ]
+        }
+    )
+    net_calls = {"watch": 0, "next": 0}
+
+    def _fake_fetch(url: str, **_kw):
+        if "youtube.com/watch" in url:
+            net_calls["watch"] += 1
+            return {
+                "bytes": watch_html.encode("utf-8"),
+                "charset": "utf-8",
+                "status": 200,
+                "final_url": url,
+                "content_type": "text/html",
+                "etag": "",
+                "last_modified": "",
+            }
+        if "android.example.com/cap" in url:
+            return {
+                "bytes": json3_body.encode("utf-8"),
+                "charset": "utf-8",
+                "status": 200,
+                "final_url": url,
+                "content_type": "application/json",
+                "etag": "",
+                "last_modified": "",
+            }
+        return {
+            "bytes": b"",
+            "charset": "utf-8",
+            "status": 200,
+            "final_url": url,
+            "content_type": "text/plain",
+            "etag": "",
+            "last_modified": "",
+        }
+
+    def _fake_post_json(url: str, payload: dict, **_kw):
+        if "/youtubei/v1/player" in url:
+            return {
+                "captions": {
+                    "playerCaptionsTracklistRenderer": {
+                        "captionTracks": [
+                            {
+                                "languageCode": "en",
+                                "baseUrl": "https://android.example.com/cap",
+                            }
+                        ]
+                    }
+                }
+            }
+        if "/youtubei/v1/next" in url:
+            net_calls["next"] += 1
+            if "videoId" in payload:
+                return {
+                    "contents": {
+                        "itemSectionRenderer": {
+                            "sectionIdentifier": "comment-item-section",
+                            "contents": [
+                                {
+                                    "continuationItemRenderer": {
+                                        "continuationEndpoint": {
+                                            "continuationCommand": {"token": "TOK_P1"}
+                                        }
+                                    }
+                                }
+                            ],
+                        }
+                    }
+                }
+            if payload.get("continuation") == "TOK_P1":
+                muts = [
+                    {
+                        "entityKey": f"c{i}",
+                        "payload": {
+                            "commentEntityPayload": {
+                                "author": {"displayName": f"@user{i}"},
+                                "toolbar": {"likeCountNotliked": str(100 - i)},
+                                "properties": {
+                                    "commentId": f"c{i}",
+                                    "content": {
+                                        "content": (
+                                            f"Great video #{i} 🔥✨ — really clear explanation "
+                                            "of architecture and performance!"
+                                        )
+                                    },
+                                },
+                            }
+                        },
+                    }
+                    for i in range(20)
+                ]
+                return {
+                    "frameworkUpdates": {"entityBatchUpdate": {"mutations": muts}},
+                    "onResponseReceivedEndpoints": [
+                        {
+                            "reloadContinuationItemsCommand": {
+                                "continuationItems": [
+                                    {
+                                        "continuationItemRenderer": {
+                                            "continuationEndpoint": {
+                                                "continuationCommand": {"token": "TOK_P2"}
+                                            }
+                                        }
+                                    }
+                                ]
+                            }
+                        }
+                    ],
+                }
+            if payload.get("continuation") == "TOK_P2":
+                # Simulate transient page-2 network failure: page-1 comments MUST be preserved
+                raise TimeoutError("page 2 timeout")
+        return {}
+
+    monkeypatch.setattr(lens_engine, "_http_fetch", _fake_fetch)
+    monkeypatch.setattr(lens_engine, "_http_post_json", _fake_post_json)
+    monkeypatch.setattr(lens_engine, "get_lens_cache_dir", lambda: tmp_path)
+
+    # 1. MCP scrape with comments=40: preserves 20 partial comments + fits <= 9,500 B UTF-8 JSON
+    raw_mcp_1 = server.arisu_cu_browser_action(
+        action="scrape",
+        url="https://www.youtube.com/watch?v=M7znDYBC70o",
+        value="comments=40",
+    )
+    json_text_1 = raw_mcp_1[0].text
+    assert len(json_text_1.encode("utf-8")) <= lens_engine.LENS_MCP_INLINE_MAX_BYTES
+    p1 = json.loads(json_text_1)
+    assert p1["ok"] is True
+    assert p1["comment_count"] == 20
+    assert p1.get("comments_partial") is True
+    assert p1["truncated"] is True
+    assert "next_value" in p1
+    assert "[0:00]" in p1["markdown"]
+    assert p1["markdown"].index("## Transcript") > 0
+    assert net_calls["watch"] == 1
+
+    # 2. Continuation via ONLY offset=... (omitting comments=40) hits cache with 0 network & 0 gap
+    next_off = p1["next_offset"]
+    raw_mcp_2 = server.arisu_cu_browser_action(
+        action="scrape",
+        url="https://youtu.be/M7znDYBC70o?si=tracking123",
+        value=f"offset={next_off}",
+    )
+    json_text_2 = raw_mcp_2[0].text
+    assert len(json_text_2.encode("utf-8")) <= lens_engine.LENS_MCP_INLINE_MAX_BYTES
+    p2 = json.loads(json_text_2)
+    assert p2["cache_hit"] is True
+    assert p2["offset"] == next_off
+    assert p2["markdown_chars"] == p1["markdown_chars"]
+    assert "links" not in p2 and "caption_languages" not in p2
+    assert net_calls["watch"] == 1
+
+    # 3. section=comments & comments=0 both serve from superset cache with 0 extra HTTP calls
+    raw_mcp_c = server.arisu_cu_browser_action(
+        action="scrape",
+        url="https://www.youtube.com/watch?v=M7znDYBC70o",
+        value="section=comments",
+    )
+    pc = json.loads(raw_mcp_c[0].text)
+    assert pc["cache_hit"] is True
+    assert pc["section"] == "comments"
+    assert "## Top Comments (20)" in pc["markdown"]
+    assert "## Transcript" not in pc["markdown"]
+    assert net_calls["watch"] == 1
+
+    # 4. refresh=1 forces a live re-fetch bypassing cache
+    raw_mcp_ref = server.arisu_cu_browser_action(
+        action="scrape",
+        url="https://www.youtube.com/watch?v=M7znDYBC70o",
+        value="comments=0,refresh=1",
+    )
+    pref = json.loads(raw_mcp_ref[0].text)
+    assert pref["cache_hit"] is False
+    assert pref["comment_count"] == 0
+    assert net_calls["watch"] == 2
+
+    # 5. Batch op='scrape' forwards per-step `value` options cleanly
+    captured_batch: dict = {}
+
+    def _fake_scrape_many(urls, **kw):
+        captured_batch["urls"] = urls
+        captured_batch["kw"] = kw
+        return {
+            "ok": True,
+            "engine": "arisu_lens",
+            "mode": "lens_batch_scrape",
+            "credits_used": 0,
+            "count": len(urls),
+            "results": [{"ok": True, "url": u, "title": "OK", "markdown": "ok"} for u in urls],
+        }
+
+    monkeypatch.setattr(lens_engine, "scrape_many", _fake_scrape_many)
+    server.arisu_cu_browser_action(
+        action="batch",
+        steps=[
+            {"op": "scrape", "url": "https://example.com/a", "value": "comments=10,lang=id"},
+            {"op": "scrape", "url": "https://example.com/b", "value": "section=transcript"},
+        ],
+    )
+    per_opts = captured_batch["kw"]["per_url_options"]
+    assert per_opts[0]["max_comments"] == 10
+    assert per_opts[0]["strict_lang_order"] is True
+    assert per_opts[1]["section"] == "transcript"

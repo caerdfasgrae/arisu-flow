@@ -46,12 +46,19 @@ async def lens_scrape(params: dict[str, Any], ctx: ConnectorContext) -> dict[str
         kwargs["include_comments"] = bool(params["include_comments"])
     if "max_comments" in params:
         kwargs["max_comments"] = int(params["max_comments"])
+        kwargs["comments_explicit"] = True
+    if "section" in params and params["section"]:
+        kwargs["section"] = str(params["section"]).strip().lower()
+    if "refresh" in params:
+        kwargs["refresh"] = bool(params["refresh"])
     if "preferred_langs" in params and params["preferred_langs"]:
         langs = params["preferred_langs"]
         if isinstance(langs, str):
             kwargs["preferred_langs"] = tuple(x.strip() for x in langs.split(",") if x.strip())
         elif isinstance(langs, list | tuple):
             kwargs["preferred_langs"] = tuple(str(x).strip() for x in langs if str(x).strip())
+        if kwargs.get("preferred_langs"):
+            kwargs["strict_lang_order"] = True
     return await asyncio.to_thread(lens.scrape_url, url, **kwargs)
 
 

@@ -1653,6 +1653,95 @@ def _run_browser_batch_steps(
     )
 
 
+def _serialize_mcp_json(payload: dict[str, Any]) -> str:
+    """Compact UTF-8 JSON serialization avoiding \\uXXXX bloat on non-ASCII/emoji text."""
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
+
+def _fit_mcp_scrape_inline_budget(
+    out_scrape: dict[str, Any],
+    *,
+    max_bytes: int = lens_engine.LENS_MCP_INLINE_MAX_BYTES,
+) -> dict[str, Any]:
+    """Keep default MCP scrape payloads safely below the 10 KB host inline threshold.
+
+    Preserves exact character continuity (`next_offset` / `next_value` / `remaining_chars`)
+    so zero characters are lost across continuation chunks.
+    """
+    if isinstance(out_scrape.get("links"), list) and len(out_scrape["links"]) > 15:
+        out_scrape["links_total"] = len(out_scrape["links"])
+        out_scrape["links"] = out_scrape["links"][:15]
+
+    cap_langs = out_scrape.get("caption_languages")
+    if (
+        out_scrape.get("has_transcript")
+        and isinstance(cap_langs, list)
+        and len(cap_langs) > 6
+    ):
+        active_lang = out_scrape.get("caption_lang")
+        short_langs: list[str] = []
+        if isinstance(active_lang, str) and active_lang:
+            short_langs.append(active_lang)
+        for code in cap_langs:
+            if code not in short_langs:
+                short_langs.append(code)
+            if len(short_langs) >= 5:
+                break
+        out_scrape["caption_languages_count"] = len(cap_langs)
+        out_scrape["caption_languages"] = short_langs
+
+    md = out_scrape.get("markdown")
+    if not isinstance(md, str) or len(md) <= 800:
+        return out_scrape
+
+    # Derive reusable directive prefix from existing next_value if present
+    prefix = ""
+    prev_nv = str(out_scrape.get("next_value") or "")
+    if prev_nv:
+        parts = [p for p in prev_nv.split(",") if p and not p.startswith("offset=")]
+        prefix = ",".join(parts)
+    elif out_scrape.get("mode") == "lens_youtube":
+        sec = str(out_scrape.get("section") or "all")
+        cc = int(out_scrape.get("comment_count") or 0)
+        prefix = lens_engine.build_next_value_prefix(
+            is_youtube=True,
+            max_comments=cc,
+            section=sec,
+        )
+
+    eff_offset = int(out_scrape.get("offset") or 0)
+    total_chars = int(out_scrape.get("markdown_chars") or (eff_offset + len(md)))
+
+    for _ in range(4):
+        size_b = len(_serialize_mcp_json(out_scrape).encode("utf-8"))
+        if size_b <= max_bytes:
+            break
+        cur_md = str(out_scrape["markdown"])
+        if len(cur_md) <= 800:
+            break
+        overflow = size_b - max_bytes
+        cut_chars = max(overflow, 96)
+        new_len = max(800, len(cur_md) - cut_chars)
+        trimmed = cur_md[:new_len]
+        remaining = max(0, total_chars - (eff_offset + len(trimmed)))
+        out_scrape["markdown"] = trimmed
+        out_scrape["returned_chars"] = len(trimmed)
+        out_scrape["remaining_chars"] = remaining
+        out_scrape["truncated"] = remaining > 0
+        if remaining > 0:
+            next_off = eff_offset + len(trimmed)
+            out_scrape["next_offset"] = next_off
+            nv = f"{prefix},offset={next_off}" if prefix else f"offset={next_off}"
+            out_scrape["next_value"] = nv
+            if remaining > lens_engine.LENS_BULK_READ_THRESHOLD:
+                out_scrape["bulk_read_value"] = (
+                    f"{nv},max_chars={lens_engine.LENS_BULK_READ_MAX_CHARS}"
+                )
+            else:
+                out_scrape.pop("bulk_read_value", None)
+    return out_scrape
+
+
 def _parse_lens_scrape_options(value: str | None) -> dict[str, Any]:
     """Parse lightweight `key=val` scrape directives from `value` without adding schema params."""
     raw = str(value or "").strip()
@@ -1664,9 +1753,12 @@ def _parse_lens_scrape_options(value: str | None) -> dict[str, Any]:
         if not part:
             continue
         if "=" not in part:
-            if part.lower() == "no_comments":
+            low_part = part.lower()
+            if low_part == "no_comments":
                 opts["include_comments"] = False
                 opts["max_comments"] = 0
+            elif low_part == "refresh":
+                opts["refresh"] = True
             continue
         k, v = part.split("=", 1)
         key = k.strip().lower()
@@ -1687,6 +1779,10 @@ def _parse_lens_scrape_options(value: str | None) -> dict[str, Any]:
             ]
             if langs:
                 opts["preferred_langs"] = tuple(langs)
+        elif key == "section" and val.lower() in lens_engine.LENS_VALID_SECTIONS:
+            opts["section"] = val.lower()
+        elif key == "refresh":
+            opts["refresh"] = val.lower() not in ("0", "false", "no", "off")
     return opts
 
 
@@ -1835,9 +1931,20 @@ def arisu_cu_browser_action(
                     ]
             else:
                 lens_opts = _parse_lens_scrape_options(value)
-                scraped = lens_engine.scrape_url(url, timeout_s=fc_timeout, **lens_opts)
+                explicit_max_chars = "max_chars" in lens_opts
+                call_opts = dict(lens_opts)
+                if "max_comments" in lens_opts:
+                    call_opts["comments_explicit"] = True
+                if "preferred_langs" in lens_opts:
+                    call_opts["strict_lang_order"] = True
+                if not explicit_max_chars:
+                    call_opts["max_chars"] = lens_engine.LENS_MCP_INLINE_MAX_CHARS
+                call_opts["compact_continuation"] = True
+                scraped = lens_engine.scrape_url(url, timeout_s=fc_timeout, **call_opts)
             check_browser_target_denylist(scraped.get("title"), scraped.get("url"))
             out_scrape = {"action": "scrape", **scraped}
+            if not use_firecrawl and not explicit_max_chars:
+                out_scrape = _fit_mcp_scrape_inline_budget(out_scrape)
             _AUDIT.log(
                 session_id=_SESSION.session_id,
                 tool="arisu_cu_browser_action",
@@ -1850,7 +1957,7 @@ def arisu_cu_browser_action(
                     "engine": scraped.get("engine", "firecrawl"),
                 },
             )
-            return [TextContent(type="text", text=json.dumps(out_scrape))]
+            return [TextContent(type="text", text=_serialize_mcp_json(out_scrape))]
 
         if action == "search":
             query = str(text or "").strip()
@@ -1926,7 +2033,7 @@ def arisu_cu_browser_action(
                     "engine": searched.get("engine", "firecrawl"),
                 },
             )
-            return [TextContent(type="text", text=json.dumps(out_search))]
+            return [TextContent(type="text", text=_serialize_mcp_json(out_search))]
 
         if action == "map":
             if not url:
@@ -1958,7 +2065,7 @@ def arisu_cu_browser_action(
                 latency_ms=(time.perf_counter() - t0) * 1000.0,
                 args={"action": "map", "url": url, "query": text, "count": len(safe_urls)},
             )
-            return [TextContent(type="text", text=json.dumps(out_map))]
+            return [TextContent(type="text", text=_serialize_mcp_json(out_map))]
 
         if (
             action == "batch"
@@ -1970,12 +2077,25 @@ def arisu_cu_browser_action(
             )
         ):
             batch_urls: list[str] = []
+            per_url_opts: list[dict[str, Any]] = []
+            default_val_opts = _parse_lens_scrape_options(value)
             for idx, raw_step in enumerate(steps):
                 s_url = str(raw_step.get("url") or "").strip()
                 if not s_url:
                     raise InvalidParamComboError(f"Batch step {idx} ('scrape') requires url")
                 check_browser_target_denylist(None, s_url)
                 batch_urls.append(s_url)
+                step_val = raw_step.get("value")
+                step_opts = (
+                    _parse_lens_scrape_options(str(step_val))
+                    if step_val is not None
+                    else dict(default_val_opts)
+                )
+                if "max_comments" in step_opts:
+                    step_opts["comments_explicit"] = True
+                if "preferred_langs" in step_opts:
+                    step_opts["strict_lang_order"] = True
+                per_url_opts.append(step_opts)
             hud.send_event(
                 "state",
                 state="working",
@@ -1983,7 +2103,15 @@ def arisu_cu_browser_action(
                 mood="wink",
             )
             fc_timeout = max(float(timeout_s), 10.0)
-            batch_res = lens_engine.scrape_many(batch_urls, timeout_s=fc_timeout)
+            adaptive_each = 4000 if len(batch_urls) <= 2 else 6000
+            has_any_opts = any(bool(o) for o in per_url_opts)
+            batch_kwargs: dict[str, Any] = {
+                "timeout_s": fc_timeout,
+                "max_chars_each": adaptive_each,
+            }
+            if has_any_opts:
+                batch_kwargs["per_url_options"] = per_url_opts
+            batch_res = lens_engine.scrape_many(batch_urls, **batch_kwargs)
             safe_items: list[dict[str, Any]] = []
             for item in batch_res.get("results", []):
                 if item.get("ok"):
@@ -1998,7 +2126,7 @@ def arisu_cu_browser_action(
                 latency_ms=(time.perf_counter() - t0) * 1000.0,
                 args={"action": "batch", "op": "scrape", "count": len(batch_urls)},
             )
-            return [TextContent(type="text", text=json.dumps(out_bscrape))]
+            return [TextContent(type="text", text=_serialize_mcp_json(out_bscrape))]
 
         if action == "launch":
             monitors = enumerate_monitors()
