@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Any
 
 __all__ = [
     "MonitorInfo",
@@ -17,10 +18,17 @@ __all__ = [
 ]
 
 import ctypes
-from ctypes import wintypes
+import sys
 
-_user32 = ctypes.WinDLL("user32", use_last_error=True)
-_shcore = ctypes.WinDLL("shcore", use_last_error=True)
+if sys.platform == "win32":
+    from ctypes import wintypes
+
+    _user32: Any = ctypes.WinDLL("user32", use_last_error=True)
+    _shcore: Any = ctypes.WinDLL("shcore", use_last_error=True)
+else:
+    wintypes = None  # type: ignore[assignment]
+    _user32 = None
+    _shcore = None
 
 _DPI_INITIALIZED: str | None = None
 
@@ -79,14 +87,20 @@ class VirtualScreenRect:
     height: int
 
 
-class _MONITORINFOEXW(ctypes.Structure):
-    _fields_ = [
-        ("cbSize", wintypes.DWORD),
-        ("rcMonitor", wintypes.RECT),
-        ("rcWork", wintypes.RECT),
-        ("dwFlags", wintypes.DWORD),
-        ("szDevice", wintypes.WCHAR * 32),
-    ]
+if sys.platform == "win32":
+
+    class _MONITORINFOEXW(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wintypes.DWORD),
+            ("rcMonitor", wintypes.RECT),
+            ("rcWork", wintypes.RECT),
+            ("dwFlags", wintypes.DWORD),
+            ("szDevice", wintypes.WCHAR * 32),
+        ]
+else:
+
+    class _MONITORINFOEXW:  # pragma: no cover - Windows-only struct
+        pass
 
 
 def enable_per_monitor_dpi_v2() -> str:

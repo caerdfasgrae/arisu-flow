@@ -8,7 +8,12 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
-from ctypes import wintypes
+from typing import Any
+
+if sys.platform == "win32":
+    from ctypes import wintypes
+else:
+    wintypes = None  # type: ignore[assignment]
 
 from arisu_cua.display.monitors import VirtualScreenRect, get_virtual_screen_rect
 
@@ -447,19 +452,26 @@ WM_QUIT_MSG = 0x0012
 LLKHF_INJECTED = 0x00000010
 
 
-class _KBDLLHOOKSTRUCT(ctypes.Structure):
-    _fields_ = [
-        ("vkCode", wintypes.DWORD),
-        ("scanCode", wintypes.DWORD),
-        ("flags", wintypes.DWORD),
-        ("time", wintypes.DWORD),
-        ("dwExtraInfo", ctypes.c_size_t),
-    ]
+if sys.platform == "win32":
 
+    class _KBDLLHOOKSTRUCT(ctypes.Structure):
+        _fields_ = [
+            ("vkCode", wintypes.DWORD),
+            ("scanCode", wintypes.DWORD),
+            ("flags", wintypes.DWORD),
+            ("time", wintypes.DWORD),
+            ("dwExtraInfo", ctypes.c_size_t),
+        ]
 
-_LL_KBD_PROC = ctypes.WINFUNCTYPE(
-    ctypes.c_ssize_t, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM
-)
+    _LL_KBD_PROC: Any = ctypes.WINFUNCTYPE(
+        ctypes.c_ssize_t, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM
+    )
+else:
+
+    class _KBDLLHOOKSTRUCT:  # pragma: no cover - Windows-only struct
+        pass
+
+    _LL_KBD_PROC = None
 
 
 class PhysicalKeyboardTakeoverMonitor:
