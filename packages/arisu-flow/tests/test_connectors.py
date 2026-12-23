@@ -147,3 +147,52 @@ def test_format_radar_digest_deterministic(tmp_path: Path) -> None:
     assert res["subject"] == "[Release Radar] Update: uv Releases"
     assert "- v0.9.0" in res["text"]
     assert "First real paragraph with release notes." in res["text"]
+
+
+def test_arisu_lens_scrape_many_and_map_match_real_engine_signatures(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Regression test ensuring arisu-flow lens bridge matches real lens_engine signatures."""
+    import importlib
+
+    lens_mod = importlib.import_module("arisu_cua.browser.lens_engine")
+    monkeypatch.setattr(
+        lens_mod,
+        "_http_get",
+        lambda url, **_kw: ("<html><head><title>Doc</title></head><body>Hi</body></html>", 200, url),  # noqa: E501
+    )
+    monkeypatch.setattr(
+        lens_mod,
+        "_http_fetch",
+        lambda url, **_kw: {
+            "bytes": b"<html><head><title>Doc</title></head><body><main>Hello</main></body></html>",
+            "charset": "utf-8",
+            "status": 200,
+            "final_url": url,
+            "content_type": "text/html",
+            "etag": "",
+            "last_modified": "",
+        },
+    )
+
+    reg = build_default_registry()
+    ctx = _make_ctx(tmp_path, {}, dry_run=False)
+
+    batch_res = asyncio.run(
+        reg.invoke(
+            "arisu_lens.scrape_many",
+            {"urls": ["https://example.com/a", "https://example.com/b"], "max_chars": 1000},
+            ctx,
+        )
+    )
+    assert batch_res["ok"] is True
+    assert batch_res["count"] == 2
+
+    map_res = asyncio.run(
+        reg.invoke(
+            "arisu_lens.map",
+            {"url": "https://example.com/", "search_filter": "example", "limit": 5},
+            ctx,
+        )
+    )
+    assert map_res["ok"] is True

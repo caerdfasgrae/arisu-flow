@@ -86,6 +86,25 @@ def test_sqlite_ledger_redacts_secrets_before_persist(tmp_path: Path) -> None:
     assert b"super_secret_token_98765" not in raw_bytes
 
 
+def test_sqlite_ledger_orders_same_second_runs_newest_first(tmp_path: Path) -> None:
+    ledger = SqliteRunLedger(tmp_path / "runs.db")
+    ts = "2026-12-23T02:00:00+00:00"
+    for rid, st in (("run_first", "success"), ("run_second", "skipped_unchanged")):
+        ledger.start_run(
+            run_id=rid,
+            flow_id="same-sec",
+            flow_name="Same Sec",
+            dry_run=False,
+            started_at=ts,
+        )
+        ledger.finish_run(run_id=rid, status=st, finished_at=ts, duration_ms=1, summary={})
+
+    rows = ledger.list_runs(limit=5, flow_id="same-sec")
+    assert [r["run_id"] for r in rows] == ["run_second", "run_first"]
+    last = ledger.last_run_for_flow("same-sec")
+    assert last is not None and last["run_id"] == "run_second"
+
+
 def test_cron_matcher_and_due_window() -> None:
     # 08:00 WIB == 01:00 UTC
     dt_wib_8am = datetime.datetime(

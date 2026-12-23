@@ -1,8 +1,10 @@
-"""Arisu Lens v3 — 100% Local, Zero-Credit Web & Document Reader, Mapper & Search Engine.
+"""Arisu Lens v3.1 — 100% Local, Zero-Credit Web & Document Reader, Mapper & Search Engine.
 
 Public API (clean, non-overlapping responsibilities):
-- `scrape_url(url)`     : Smart optical router (GitHub raw -> YouTube InnerTube/json3 -> PDF ->
-                          Raw/JSON -> GFM HTML + silent headless Chrome SPA fallback) + ETag cache.
+- `scrape_url(url)`     : Smart optical router (GitHub raw -> GitHub public API -> HN Algolia ->
+                          YouTube multi-client InnerTube + parallel top comments -> PDF/ArXiv ->
+                          Raw/JSON -> GFM HTML + silent headless Chrome SPA fallback) + ETag cache
+                          + zero-network offset pagination + structured failure taxonomy.
 - `scrape_many(urls)`   : Bounded parallel multi-URL scrape (max 5 URLs via ThreadPoolExecutor).
 - `map_site(url)`       : Zero-credit site discovery (`/llms.txt` -> `/sitemap.xml` -> page links).
 - `search_web(query)`   : Zero-credit web search (Bing RSS primary -> DuckDuckGo HTML fallback).
@@ -25,21 +27,34 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-from arisu_cua.browser.cdp_client import find_system_browser_exe
 from arisu_cua.browser.lens_extractors import (
+    _BOT_GATE_HOSTS,
+    classify_lens_failure,
     compute_content_hash,
     detect_captcha_markers,
+    detect_login_or_paywall,
+    extract_arxiv_id,
+    extract_hn_item_id,
+    extract_json_object_after,
     extract_markdown_outline,
     extract_pdf_markdown,
     extract_youtube_chapters,
+    extract_youtube_comment_continuation,
     extract_youtube_video_id,
+    format_compact_int,
+    format_duration_hms,
+    format_github_api_markdown,
+    format_hn_algolia_markdown,
     html_to_markdown,
     parse_bing_rss_results,
     parse_ddg_html_results,
+    parse_github_api_route,
     parse_llms_txt_urls,
     parse_sitemap_urls,
     parse_youtube_captions,
+    parse_youtube_comments_batch,
     resolve_github_raw_candidates,
+    select_youtube_caption_track,
 )
 from arisu_cua.config import FIRECRAWL_MAX_MARKDOWN_CHARS, get_app_data_dir
 from arisu_cua.safety.killswitch import ArisuError
@@ -48,9 +63,27 @@ LENS_DEFAULT_TIMEOUT_S = 15.0
 LENS_CACHE_TTL_S = 900.0  # 15 minutes
 LENS_MAX_PDF_BYTES = 15 * 1024 * 1024  # 15 MB safety bound
 LENS_MAX_BATCH_URLS = 5
+LENS_DEFAULT_YT_COMMENTS = 20
+LENS_MAX_YT_COMMENTS = 80
 LENS_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+
+# Resilient InnerTube mobile player clients (tested live against 2026 PO-token changes)
+_YT_INNERTUBE_CLIENTS: tuple[tuple[str, str, dict[str, Any], str], ...] = (
+    (
+        "ANDROID",
+        "20.10.38",
+        {"androidSdkVersion": 33},
+        "com.google.android.youtube/20.10.38 (Linux; U; Android 13; US) gzip",
+    ),
+    (
+        "IOS",
+        "20.10.4",
+        {"deviceModel": "iPhone16,2"},
+        "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+    ),
 )
 
 
@@ -141,116 +174,314 @@ def _http_get(
     return text, int(fetched["status"]), str(fetched["final_url"])
 
 
-def _fetch_youtube_innertube_player(video_id: str, *, timeout_s: float = 10.0) -> dict[str, Any]:
-    """Fetch YouTube player metadata & captionTracks via public InnerTube ANDROID client."""
-    payload = json.dumps(
-        {
-            "context": {
-                "client": {
-                    "clientName": "ANDROID",
-                    "clientVersion": "19.09.37",
-                    "androidSdkVersion": 30,
-                    "hl": "en",
-                    "gl": "US",
-                }
-            },
-            "videoId": video_id,
-        }
-    ).encode()
-    req = urllib.request.Request(
-        "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
-        data=payload,
-        headers={
-            "Content-Type": "application/json",
-            "User-Agent": "com.google.android.youtube/19.09.37 (Linux; U; Android 11) gzip",
-        },
-        method="POST",
+def _http_post_json(
+    url: str,
+    payload: dict[str, Any],
+    *,
+    headers: dict[str, str] | None = None,
+    timeout_s: float = 10.0,
+) -> dict[str, Any]:
+    """Perform stdlib JSON POST with gzip decoding."""
+    req_headers = {
+        "Content-Type": "application/json",
+        "Accept-Encoding": "gzip",
+        "User-Agent": LENS_USER_AGENT,
+    }
+    if headers:
+        req_headers.update(headers)
+    body = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(url, data=body, headers=req_headers, method="POST")
+    with urllib.request.urlopen(req, timeout=min(max(float(timeout_s), 2.0), 15.0)) as resp:
+        raw = resp.read(4 * 1024 * 1024)
+        if resp.headers.get("Content-Encoding", "").lower() == "gzip":
+            raw = gzip.decompress(raw)
+        loaded = json.loads(raw.decode("utf-8", errors="replace"))
+        return loaded if isinstance(loaded, dict) else {}
+
+
+def _fetch_youtube_innertube_player(
+    video_id: str,
+    *,
+    api_key: str = "",
+    client_name: str = "ANDROID",
+    client_version: str = "20.10.38",
+    client_extra: dict[str, Any] | None = None,
+    user_agent: str = "com.google.android.youtube/20.10.38 (Linux; U; Android 13; US) gzip",
+    timeout_s: float = 8.0,
+) -> dict[str, Any]:
+    """Fetch YouTube player metadata & captionTracks via a public InnerTube client."""
+    client_ctx: dict[str, Any] = {
+        "clientName": client_name,
+        "clientVersion": client_version,
+        "hl": "en",
+        "gl": "US",
+    }
+    if client_extra:
+        client_ctx.update(client_extra)
+    endpoint = (
+        f"https://www.youtube.com/youtubei/v1/player?key={urllib.parse.quote(api_key, safe='')}"
+        if api_key
+        else "https://www.youtube.com/youtubei/v1/player?prettyPrint=false"
     )
     try:
-        with urllib.request.urlopen(req, timeout=min(max(timeout_s, 3.0), 12.0)) as resp:
-            raw = resp.read()
-            if resp.headers.get("Content-Encoding", "").lower() == "gzip":
-                raw = gzip.decompress(raw)
-            parsed = json.loads(raw.decode("utf-8", errors="replace"))
-            return parsed if isinstance(parsed, dict) else {}
+        return _http_post_json(
+            endpoint,
+            {"context": {"client": client_ctx}, "videoId": video_id},
+            headers={"User-Agent": user_agent},
+            timeout_s=timeout_s,
+        )
     except Exception:
         return {}
 
 
-def _try_extract_youtube_markdown(
-    page_html: str, url: str, video_id: str, *, timeout_s: float = LENS_DEFAULT_TIMEOUT_S
-) -> dict[str, Any] | None:
-    """Extract YouTube title, description, chapters, and captions (HTML + InnerTube fallback)."""
-    player: dict[str, Any] = {}
-    m = re.search(r"ytInitialPlayerResponse\s*=\s*(\{.+?\})\s*;", page_html)
-    if m:
+def _fetch_caption_text_from_tracks(
+    tracks: list[dict[str, Any]],
+    *,
+    preferred_langs: tuple[str, ...],
+    user_agent: str,
+    timeout_s: float,
+) -> tuple[str, list[str], str]:
+    """Fetch and parse a non-empty transcript from captionTracks."""
+    chosen, langs = select_youtube_caption_track(tracks, preferred_langs=preferred_langs)
+    if not chosen:
+        return "", langs, ""
+    base_url = str(chosen.get("baseUrl") or "")
+    chosen_lang = str(chosen.get("languageCode") or "")
+    if not base_url:
+        return "", langs, chosen_lang
+    sep = "&" if "?" in base_url else "?"
+    for cap_url in (f"{base_url}{sep}fmt=json3", base_url):
         try:
-            loaded = json.loads(m.group(1))
-            if isinstance(loaded, dict):
-                player = loaded
+            raw_cap, _, _ = _http_get(
+                cap_url,
+                timeout_s=min(timeout_s, 8.0),
+                headers={"User-Agent": user_agent},
+            )
+            parsed_cap = parse_youtube_captions(raw_cap)
+            if parsed_cap:
+                return parsed_cap, langs, chosen_lang
         except Exception:
-            player = {}
+            continue
+    return "", langs, chosen_lang
 
-    tracks = (
+
+def _fetch_youtube_top_comments(
+    video_id: str,
+    *,
+    api_key: str,
+    web_version: str,
+    initial_token: str | None = None,
+    max_comments: int = LENS_DEFAULT_YT_COMMENTS,
+    timeout_s: float = 8.0,
+) -> list[dict[str, str]]:
+    """Fetch top YouTube comments via `/youtubei/v1/next` without an API key."""
+    if not api_key or max_comments <= 0:
+        return []
+    eff_limit = min(max(int(max_comments), 1), LENS_MAX_YT_COMMENTS)
+    endpoint = (
+        f"https://www.youtube.com/youtubei/v1/next?key={urllib.parse.quote(api_key, safe='')}"
+    )
+    ctx = {
+        "context": {
+            "client": {
+                "clientName": "WEB",
+                "clientVersion": web_version or "2.20260101.00.00",
+                "hl": "en",
+                "gl": "US",
+            }
+        }
+    }
+    token = initial_token
+    try:
+        if not token:
+            init_data = _http_post_json(
+                endpoint,
+                {**ctx, "videoId": video_id},
+                timeout_s=min(timeout_s, 6.0),
+            )
+            token = extract_youtube_comment_continuation(init_data)
+        if not token:
+            return []
+
+        collected: list[dict[str, str]] = []
+        max_pages = min(4, max(1, (eff_limit + 19) // 20))
+        for _ in range(max_pages):
+            if not token or len(collected) >= eff_limit:
+                break
+            batch_data = _http_post_json(
+                endpoint,
+                {**ctx, "continuation": token},
+                timeout_s=min(timeout_s, 6.0),
+            )
+            batch_comments, next_tok = parse_youtube_comments_batch(batch_data)
+            if not batch_comments:
+                break
+            collected.extend(batch_comments)
+            token = next_tok
+        return collected[:eff_limit]
+    except Exception:
+        return []
+
+
+def _try_extract_youtube_markdown(
+    page_html: str,
+    url: str,
+    video_id: str,
+    *,
+    timeout_s: float = LENS_DEFAULT_TIMEOUT_S,
+    include_comments: bool = True,
+    max_comments: int = LENS_DEFAULT_YT_COMMENTS,
+    preferred_langs: tuple[str, ...] = ("en", "id"),
+) -> dict[str, Any] | None:
+    """Extract YouTube metadata, chapters, multi-client captions, and parallel top comments."""
+    player = extract_json_object_after(page_html, "ytInitialPlayerResponse") or {}
+    yt_initial_data = extract_json_object_after(page_html, "ytInitialData") or {}
+
+    key_m = re.search(r'"INNERTUBE_API_KEY"\s*:\s*"([^"]+)"', page_html)
+    ver_m = re.search(r'"INNERTUBE_CLIENT_VERSION"\s*:\s*"([^"]+)"', page_html)
+    api_key = key_m.group(1) if key_m else ""
+    web_ver = ver_m.group(1) if ver_m else "2.20260101.00.00"
+    initial_comment_tok = (
+        extract_youtube_comment_continuation(yt_initial_data) if yt_initial_data else None
+    )
+
+    web_tracks = (
         (player.get("captions") or {})
         .get("playerCaptionsTracklistRenderer", {})
         .get("captionTracks", [])
     )
-    # Fallback to InnerTube ANDROID player when web HTML omits captionTracks (common on Shorts)
-    if not tracks:
-        it_player = _fetch_youtube_innertube_player(video_id, timeout_s=timeout_s)
-        if it_player:
+
+    def _run_captions() -> tuple[str, list[str], str, dict[str, Any]]:
+        nonlocal player
+        caption_langs: list[str] = []
+        chosen_lang = ""
+        fallback_player: dict[str, Any] = {}
+
+        # 1. Try resilient mobile InnerTube clients FIRST (WEB timedtext often returns 0 bytes)
+        for cname, cver, cextra, cua in _YT_INNERTUBE_CLIENTS:
+            it_player = _fetch_youtube_innertube_player(
+                video_id,
+                api_key=api_key,
+                client_name=cname,
+                client_version=cver,
+                client_extra=cextra,
+                user_agent=cua,
+                timeout_s=min(timeout_s, 8.0),
+            )
+            if not it_player:
+                continue
+            if not fallback_player and it_player.get("videoDetails"):
+                fallback_player = it_player
             it_tracks = (
                 (it_player.get("captions") or {})
                 .get("playerCaptionsTracklistRenderer", {})
                 .get("captionTracks", [])
             )
-            if it_tracks:
-                tracks = it_tracks
-            if not player.get("videoDetails") and it_player.get("videoDetails"):
-                player = it_player
+            if isinstance(it_tracks, list) and it_tracks:
+                txt, langs, lang_used = _fetch_caption_text_from_tracks(
+                    it_tracks,
+                    preferred_langs=preferred_langs,
+                    user_agent=cua,
+                    timeout_s=timeout_s,
+                )
+                if langs and not caption_langs:
+                    caption_langs = langs
+                if txt:
+                    return txt, langs, lang_used, fallback_player
 
+        # 2. Fallback to watch-HTML captionTracks (also supports mocked unit tests)
+        if isinstance(web_tracks, list) and web_tracks:
+            txt, langs, lang_used = _fetch_caption_text_from_tracks(
+                web_tracks,
+                preferred_langs=preferred_langs,
+                user_agent=LENS_USER_AGENT,
+                timeout_s=timeout_s,
+            )
+            if langs and not caption_langs:
+                caption_langs = langs
+            if txt:
+                return txt, langs, lang_used, fallback_player
+
+        return "", caption_langs, chosen_lang, fallback_player
+
+    def _run_comments() -> list[dict[str, str]]:
+        if not include_comments or max_comments <= 0 or not api_key:
+            return []
+        return _fetch_youtube_top_comments(
+            video_id,
+            api_key=api_key,
+            web_version=web_ver,
+            initial_token=initial_comment_tok,
+            max_comments=max_comments,
+            timeout_s=min(timeout_s, 8.0),
+        )
+
+    # Run captions + top comments concurrently so latency stays ~1.5-2.5s total
+    if include_comments and max_comments > 0 and api_key:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            f_cap = pool.submit(_run_captions)
+            f_com = pool.submit(_run_comments)
+            transcript_text, caption_langs, caption_lang, it_player = f_cap.result()
+            comments = f_com.result()
+    else:
+        transcript_text, caption_langs, caption_lang, it_player = _run_captions()
+        comments = []
+
+    if not player.get("videoDetails") and it_player.get("videoDetails"):
+        player = it_player
     if not player.get("videoDetails"):
         return None
 
     details = player.get("videoDetails") or {}
+    micro = (player.get("microformat") or {}).get("playerMicroformatRenderer", {})
     title = str(details.get("title") or "")
     author = str(details.get("author") or "")
     desc = str(details.get("shortDescription") or "")
+    views_raw = details.get("viewCount")
+    views_fmt = format_compact_int(views_raw) if views_raw else ""
+    duration_fmt = format_duration_hms(details.get("lengthSeconds"))
+    publish_date = str(micro.get("publishDate") or micro.get("uploadDate") or "").strip()[:10]
     chapters = extract_youtube_chapters(desc)
 
-    transcript_text = ""
-    if isinstance(tracks, list) and tracks:
-        chosen = next(
-            (t for t in tracks if str(t.get("languageCode", "")).startswith("en")),
-            tracks[0],
-        )
-        base_url = str(chosen.get("baseUrl") or "")
-        if base_url:
-            sep = "&" if "?" in base_url else "?"
-            for cap_url in (f"{base_url}{sep}fmt=json3", base_url):
-                try:
-                    raw_cap, _, _ = _http_get(cap_url, timeout_s=min(timeout_s, 10.0))
-                    parsed_cap = parse_youtube_captions(raw_cap)
-                    if parsed_cap:
-                        transcript_text = parsed_cap
-                        break
-                except Exception:
-                    continue
+    meta_parts = [f"Channel: {author}" if author else ""]
+    if views_fmt:
+        meta_parts.append(f"Views: {views_fmt}")
+    if duration_fmt:
+        meta_parts.append(f"Duration: {duration_fmt}")
+    if publish_date:
+        meta_parts.append(f"Published: {publish_date}")
+    meta_line = " | ".join(p for p in meta_parts if p)
 
-    sections = [f"# {title or 'YouTube Video'}", f"Channel: {author}", f"URL: {url}"]
+    sections = [f"# {title or 'YouTube Video'}"]
+    if meta_line:
+        sections.append(f"- {meta_line}")
+    sections.append(f"- URL: {url}")
     if chapters:
         ch_lines = "\n".join(f"- `{c['time']}` {c['title']}" for c in chapters)
         sections.append(f"## Chapters\n{ch_lines}")
     if desc:
-        sections.append(f"## Description\n{desc[:2500]}")
+        sections.append(f"## Description\n{desc[:1200]}")
+    if comments:
+        c_lines: list[str] = []
+        for cm in comments:
+            meta_c = f" ({cm['likes']} likes)" if cm.get("likes") and cm["likes"] != "0" else ""
+            c_lines.append(f"- **{cm['author']}**{meta_c}: {cm['text']}")
+        sections.append(f"## Top Comments ({len(comments)})\n" + "\n".join(c_lines))
     if transcript_text:
-        sections.append(f"## Transcript\n{transcript_text}")
+        lang_tag = f" ({caption_lang})" if caption_lang else ""
+        sections.append(f"## Transcript{lang_tag}\n{transcript_text}")
+
     return {
         "title": title,
         "markdown": "\n\n".join(sections),
         "chapters": chapters,
         "has_transcript": bool(transcript_text),
+        "caption_languages": caption_langs,
+        "caption_lang": caption_lang or None,
+        "comment_count": len(comments),
+        "views": views_fmt or None,
+        "duration": duration_fmt or None,
+        "publish_date": publish_date or None,
     }
 
 
@@ -258,6 +489,10 @@ def _render_spa_headless_dom(
     url: str, *, timeout_s: float = 18.0, virtual_time_budget_ms: int = 4000
 ) -> str | None:
     """Silently render a JS-SPA page using Chrome/Edge --headless=new --dump-dom (0 credits)."""
+    try:
+        from arisu_cua.browser.cdp_client import find_system_browser_exe
+    except Exception:
+        return None
     browser_exe = find_system_browser_exe()
     if browser_exe is None:
         return None
@@ -325,6 +560,32 @@ def _cache_write(cache_key: str, data: dict[str, Any], *, cache_dir: Path | None
         pass
 
 
+def _finalize_sliced_response(
+    entry: dict[str, Any],
+    *,
+    offset: int = 0,
+    max_chars: int = FIRECRAWL_MAX_MARKDOWN_CHARS,
+) -> dict[str, Any]:
+    """Slice cached or fresh full markdown cleanly without exposing internal `_full_markdown`."""
+    out = dict(entry)
+    full_md = str(out.pop("_full_markdown", None) or out.get("markdown") or "")
+    eff_offset = max(0, int(offset))
+    eff_max = max(500, min(int(max_chars), 40000))
+    sliced = full_md[eff_offset : eff_offset + eff_max]
+    remaining = max(0, len(full_md) - (eff_offset + len(sliced)))
+    out["markdown"] = sliced
+    out["markdown_chars"] = len(full_md)
+    out["offset"] = eff_offset
+    out["returned_chars"] = len(sliced)
+    out["remaining_chars"] = remaining
+    out["truncated"] = remaining > 0
+    if remaining > 0:
+        out["next_offset"] = eff_offset + len(sliced)
+    else:
+        out.pop("next_offset", None)
+    return out
+
+
 def _try_github_raw(
     target_url: str, *, timeout_s: float
 ) -> tuple[str, str, str, int] | None:
@@ -341,6 +602,63 @@ def _try_github_raw(
         except Exception:
             continue
     return None
+
+
+def _try_github_api(
+    target_url: str, *, timeout_s: float
+) -> tuple[str, str, int] | None:
+    """Try resolving GitHub Releases, Issues, or PRs via public JSON API (zero chrome noise)."""
+    kind, api_url, comments_url = parse_github_api_route(target_url)
+    if kind == "none":
+        return None
+    gh_headers = {
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "arisu-lens/3.1",
+    }
+    try:
+        raw_text, status, _ = _http_get(api_url, timeout_s=min(timeout_s, 8.0), headers=gh_headers)
+        if status != 200 or not raw_text.strip():
+            return None
+        payload = json.loads(raw_text)
+        comments_payload: list[dict[str, Any]] | None = None
+        if comments_url:
+            try:
+                c_text, c_st, _ = _http_get(
+                    comments_url, timeout_s=min(timeout_s, 6.0), headers=gh_headers
+                )
+                if c_st == 200 and c_text.strip():
+                    loaded_c = json.loads(c_text)
+                    if isinstance(loaded_c, list):
+                        comments_payload = loaded_c
+            except Exception:
+                comments_payload = None
+        title, md = format_github_api_markdown(
+            kind, payload, comments=comments_payload, source_url=target_url
+        )
+        return title, md, status
+    except Exception:
+        return None
+
+
+def _try_hn_algolia(
+    target_url: str, *, timeout_s: float, max_comments: int = 25
+) -> tuple[str, str, int] | None:
+    """Try resolving Hacker News item URLs via public Algolia API (clean comment tree)."""
+    item_id = extract_hn_item_id(target_url)
+    if not item_id:
+        return None
+    api_url = f"https://hn.algolia.com/api/v1/items/{item_id}"
+    try:
+        raw_text, status, _ = _http_get(api_url, timeout_s=min(timeout_s, 8.0))
+        if status != 200 or not raw_text.strip():
+            return None
+        payload = json.loads(raw_text)
+        if not isinstance(payload, dict):
+            return None
+        title, md = format_hn_algolia_markdown(payload, max_comments=max_comments)
+        return title, md, status
+    except Exception:
+        return None
 
 
 def _format_raw_content(raw_text: str, content_type: str, url: str) -> tuple[str, str]:
@@ -360,25 +678,33 @@ def scrape_url(
     timeout_s: float = LENS_DEFAULT_TIMEOUT_S,
     only_main_content: bool = True,
     max_chars: int = FIRECRAWL_MAX_MARKDOWN_CHARS,
+    offset: int = 0,
+    include_comments: bool = True,
+    max_comments: int = LENS_DEFAULT_YT_COMMENTS,
+    preferred_langs: tuple[str, ...] = ("en", "id"),
     cache_ttl_s: float = LENS_CACHE_TTL_S,
     cache_dir: Path | None = None,
     auto_spa_fallback: bool = True,
 ) -> dict[str, Any]:
-    """Scrape a public URL cleanly via Arisu Lens v3 smart optical router (0 credits)."""
+    """Scrape a public URL cleanly via Arisu Lens v3.1 smart optical router (0 credits)."""
     target_url = _normalize_url(url)
+    langs_norm = tuple(str(x).strip().lower() for x in preferred_langs if str(x).strip()) or (
+        "en",
+        "id",
+    )
+    eff_comments = min(max(int(max_comments), 0), LENS_MAX_YT_COMMENTS) if include_comments else 0
+
     cache_key = hashlib.sha256(
-        f"scrape:v3:{target_url}:{only_main_content}:{max_chars}".encode()
+        f"scrape:v31:{target_url}:{only_main_content}:{eff_comments}:{','.join(langs_norm)}".encode()
     ).hexdigest()[:24]
     cached_entry, is_fresh = _cache_read_entry(cache_key, ttl_s=cache_ttl_s, cache_dir=cache_dir)
     if is_fresh and cached_entry is not None:
-        return cached_entry
+        return _finalize_sliced_response(cached_entry, offset=offset, max_chars=max_chars)
 
-    # Optical Shortcut 1: GitHub file/repo -> raw.githubusercontent.com
+    # Optical Shortcut 1A: GitHub file/repo -> raw.githubusercontent.com
     gh_hit = _try_github_raw(target_url, timeout_s=timeout_s)
     if gh_hit is not None:
         raw_md, title, final_url, status_code = gh_hit
-        truncated = len(raw_md) > max_chars
-        md_out = raw_md[:max_chars] if truncated else raw_md
         out_gh: dict[str, Any] = {
             "ok": True,
             "engine": "arisu_lens",
@@ -388,16 +714,56 @@ def scrape_url(
             "url": final_url,
             "source_url": target_url,
             "title": title,
-            "markdown": md_out,
-            "markdown_chars": len(raw_md),
-            "truncated": truncated,
             "outline": extract_markdown_outline(raw_md),
             "links": [],
             "content_hash": compute_content_hash(raw_md),
             "status_code": status_code,
+            "_full_markdown": raw_md,
         }
         _cache_write(cache_key, out_gh, cache_dir=cache_dir)
-        return out_gh
+        return _finalize_sliced_response(out_gh, offset=offset, max_chars=max_chars)
+
+    # Optical Shortcut 1B: GitHub Releases / Issues / PRs -> api.github.com
+    gh_api_hit = _try_github_api(target_url, timeout_s=timeout_s)
+    if gh_api_hit is not None:
+        title, md_full, status_code = gh_api_hit
+        out_gh_api: dict[str, Any] = {
+            "ok": True,
+            "engine": "arisu_lens",
+            "mode": "lens_github_api",
+            "credits_used": 0,
+            "cache_hit": False,
+            "url": target_url,
+            "title": title,
+            "outline": extract_markdown_outline(md_full),
+            "links": [],
+            "content_hash": compute_content_hash(md_full),
+            "status_code": status_code,
+            "_full_markdown": md_full,
+        }
+        _cache_write(cache_key, out_gh_api, cache_dir=cache_dir)
+        return _finalize_sliced_response(out_gh_api, offset=offset, max_chars=max_chars)
+
+    # Optical Shortcut 1C: Hacker News Item -> Algolia Public API
+    hn_hit = _try_hn_algolia(target_url, timeout_s=timeout_s, max_comments=max(eff_comments, 20))
+    if hn_hit is not None:
+        title, md_full, status_code = hn_hit
+        out_hn: dict[str, Any] = {
+            "ok": True,
+            "engine": "arisu_lens",
+            "mode": "lens_hn_api",
+            "credits_used": 0,
+            "cache_hit": False,
+            "url": target_url,
+            "title": title,
+            "outline": extract_markdown_outline(md_full),
+            "links": [],
+            "content_hash": compute_content_hash(md_full),
+            "status_code": status_code,
+            "_full_markdown": md_full,
+        }
+        _cache_write(cache_key, out_hn, cache_dir=cache_dir)
+        return _finalize_sliced_response(out_hn, offset=offset, max_chars=max_chars)
 
     cond_headers: dict[str, str] = {}
     if cached_entry and cached_entry.get("_etag"):
@@ -410,6 +776,7 @@ def scrape_url(
     status_code = 200
     final_url = target_url
     stage1_http_err: LensError | None = None
+    target_host = (urllib.parse.urlparse(target_url).hostname or "").lower()
 
     try:
         # Use _http_get when monkeypatched in unit tests; otherwise _http_fetch for binary/ETag
@@ -425,7 +792,7 @@ def scrape_url(
                 cached_entry["cache_hit"] = True
                 cached_entry["revalidated_304"] = True
                 _cache_write(cache_key, cached_entry, cache_dir=cache_dir)
-                return cached_entry
+                return _finalize_sliced_response(cached_entry, offset=offset, max_chars=max_chars)
             raw_bytes = fetched["bytes"]
             content_type = str(fetched["content_type"])
             final_url = str(fetched["final_url"])
@@ -433,12 +800,33 @@ def scrape_url(
             if "application/pdf" not in content_type and not final_url.lower().endswith(".pdf"):
                 raw_html = raw_bytes.decode(str(fetched["charset"]), errors="replace")
     except LensError as exc:
-        if auto_spa_fallback and exc.code in ("LENS_HTTP_403", "LENS_HTTP_503"):
-            stage1_http_err = exc
+        if exc.code in ("LENS_HTTP_401", "LENS_HTTP_403", "LENS_HTTP_429", "LENS_HTTP_503"):
+            # Fast-classify known bot-gated hosts without wasting 15s in headless Chrome
+            if target_host in _BOT_GATE_HOSTS or exc.code in ("LENS_HTTP_401", "LENS_HTTP_429"):
+                f_cls, next_lane, f_hint = classify_lens_failure(login_or_bot="bot_403_blocked")
+                code_num = int(exc.code.rsplit("_", 1)[-1]) if exc.code[-1].isdigit() else 403
+                return {
+                    "ok": False,
+                    "engine": "arisu_lens",
+                    "mode": "lens_blocked",
+                    "credits_used": 0,
+                    "cache_hit": False,
+                    "url": target_url,
+                    "status_code": code_num,
+                    "code": exc.code,
+                    "error": exc.message,
+                    "failure_class": f_cls,
+                    "recommended_next_lane": next_lane,
+                    "hint": f_hint,
+                }
+            if auto_spa_fallback:
+                stage1_http_err = exc
+            else:
+                raise
         else:
             raise
 
-    # Optical Shortcut 2: Web PDF Document Lens
+    # Optical Shortcut 2: Web PDF Document Lens (with scanned-PDF detector)
     is_pdf = ("application/pdf" in content_type) or (
         raw_bytes[:5] == b"%PDF-" or final_url.lower().endswith(".pdf")
     )
@@ -450,7 +838,7 @@ def scrape_url(
                 code=str(pdf_res.get("code") or "PDF_PARSE_ERROR"),
             )
         md_full = str(pdf_res["markdown"])
-        truncated = len(md_full) > max_chars
+        scanned_pdf = bool(pdf_res.get("scanned_pdf_detected"))
         out_pdf: dict[str, Any] = {
             "ok": True,
             "engine": "arisu_lens",
@@ -459,20 +847,25 @@ def scrape_url(
             "cache_hit": False,
             "url": final_url,
             "title": str(pdf_res["title"]),
-            "markdown": md_full[:max_chars] if truncated else md_full,
-            "markdown_chars": len(md_full),
-            "truncated": truncated,
             "page_count": pdf_res.get("page_count"),
             "pages_extracted": pdf_res.get("pages_extracted"),
+            "scanned_pdf_detected": scanned_pdf,
             "outline": extract_markdown_outline(md_full),
             "links": [],
             "content_hash": compute_content_hash(md_full),
             "status_code": status_code,
+            "_full_markdown": md_full,
         }
+        if scanned_pdf:
+            f_cls, next_lane, f_hint = classify_lens_failure(scanned_pdf=True)
+            out_pdf["failure_class"] = f_cls
+            out_pdf["recommended_next_lane"] = next_lane
+            out_pdf["hint"] = f_hint
         if etag:
             out_pdf["_etag"] = etag
-        _cache_write(cache_key, out_pdf, cache_dir=cache_dir)
-        return out_pdf
+        if not scanned_pdf:
+            _cache_write(cache_key, out_pdf, cache_dir=cache_dir)
+        return _finalize_sliced_response(out_pdf, offset=offset, max_chars=max_chars)
 
     # Optical Shortcut 3: Raw Markdown / Plain Text / JSON / llms.txt (zero HTML mangling)
     is_raw_text = any(
@@ -480,7 +873,6 @@ def scrape_url(
     ) or final_url.lower().endswith((".md", ".txt", ".json"))
     if is_raw_text and raw_html:
         title, md_full = _format_raw_content(raw_html, content_type, final_url)
-        truncated = len(md_full) > max_chars
         out_raw: dict[str, Any] = {
             "ok": True,
             "engine": "arisu_lens",
@@ -489,29 +881,36 @@ def scrape_url(
             "cache_hit": False,
             "url": final_url,
             "title": title,
-            "markdown": md_full[:max_chars] if truncated else md_full,
-            "markdown_chars": len(md_full),
-            "truncated": truncated,
             "outline": extract_markdown_outline(md_full),
             "links": [],
             "content_hash": compute_content_hash(md_full),
             "status_code": status_code,
+            "_full_markdown": md_full,
         }
         if etag:
             out_raw["_etag"] = etag
         _cache_write(cache_key, out_raw, cache_dir=cache_dir)
-        return out_raw
+        return _finalize_sliced_response(out_raw, offset=offset, max_chars=max_chars)
 
-    # Optical Shortcut 4: YouTube Lens v2 (Web HTML + InnerTube ANDROID + json3 + Chapters)
+    # Optical Shortcut 4: YouTube Lens v3.1 (Multi-client InnerTube + Parallel Top Comments)
     yt_id = extract_youtube_video_id(final_url)
     yt_data = (
-        _try_extract_youtube_markdown(raw_html, final_url, yt_id, timeout_s=timeout_s)
+        _try_extract_youtube_markdown(
+            raw_html,
+            final_url,
+            yt_id,
+            timeout_s=timeout_s,
+            include_comments=eff_comments > 0,
+            max_comments=eff_comments,
+            preferred_langs=langs_norm,
+        )
         if (yt_id and raw_html)
         else None
     )
     outline: list[str] = []
     links: list[dict[str, str]] = []
     extra_meta: dict[str, Any] = {}
+    yt_missing_transcript = False
 
     if yt_data is not None:
         title = yt_data["title"]
@@ -519,8 +918,15 @@ def scrape_url(
         outline = extract_markdown_outline(markdown_full)
         extractor = "lens_youtube"
         extra_meta["has_transcript"] = yt_data["has_transcript"]
-        if yt_data["chapters"]:
-            extra_meta["chapters"] = yt_data["chapters"]
+        extra_meta["comment_count"] = yt_data["comment_count"]
+        if yt_data.get("caption_languages"):
+            extra_meta["caption_languages"] = yt_data["caption_languages"]
+        if yt_data.get("caption_lang"):
+            extra_meta["caption_lang"] = yt_data["caption_lang"]
+        for k in ("views", "duration", "publish_date", "chapters"):
+            if yt_data.get(k):
+                extra_meta[k] = yt_data[k]
+        yt_missing_transcript = not yt_data["has_transcript"]
     else:
         parsed = (
             html_to_markdown(raw_html, base_url=final_url, only_main_content=only_main_content)
@@ -532,6 +938,20 @@ def scrape_url(
         outline = parsed.get("outline", [])
         links = parsed.get("links", [])
         extractor = "lens_http_markdown"
+
+        # Enrich ArXiv /abs/ pages with direct /html/ and /pdf/ links
+        arxiv_id = extract_arxiv_id(final_url)
+        if arxiv_id and markdown_full:
+            html_link = f"https://arxiv.org/html/{arxiv_id}"
+            pdf_link = f"https://arxiv.org/pdf/{arxiv_id}"
+            extra_meta["arxiv_id"] = arxiv_id
+            extra_meta["arxiv_html_url"] = html_link
+            extra_meta["arxiv_pdf_url"] = pdf_link
+            markdown_full = (
+                f"{markdown_full}\n\n## Full Text Links\n"
+                f"- HTML5 paper: {html_link}\n"
+                f"- PDF paper: {pdf_link}"
+            )
 
         likely_spa = stage1_http_err is not None or (
             len(markdown_full) < 120 and "<script" in raw_html.lower()
@@ -553,16 +973,44 @@ def scrape_url(
                     stage1_http_err = None
 
         if stage1_http_err is not None and not markdown_full:
-            raise stage1_http_err
+            f_cls, next_lane, f_hint = classify_lens_failure(login_or_bot="bot_403_blocked")
+            code_num = (
+                int(stage1_http_err.code.rsplit("_", 1)[-1])
+                if stage1_http_err.code[-1].isdigit()
+                else 403
+            )
+            return {
+                "ok": False,
+                "engine": "arisu_lens",
+                "mode": "lens_blocked",
+                "credits_used": 0,
+                "cache_hit": False,
+                "url": target_url,
+                "status_code": code_num,
+                "code": stage1_http_err.code,
+                "error": stage1_http_err.message,
+                "failure_class": f_cls,
+                "recommended_next_lane": next_lane,
+                "hint": f_hint,
+            }
 
-    truncated = len(markdown_full) > max_chars
-    markdown = markdown_full[:max_chars] if truncated else markdown_full
     needs_js_hint = (
         extractor == "lens_http_markdown"
         and len(markdown_full) < 120
         and ("<script" in raw_html.lower())
     )
     captcha_detected = detect_captcha_markers(raw_html[:16000])
+    login_or_bot = (
+        detect_login_or_paywall(raw_html, status_code, final_url)
+        if extractor != "lens_youtube"
+        else None
+    )
+    failure_class, next_lane, failure_hint = classify_lens_failure(
+        captcha_detected=captcha_detected,
+        login_or_bot=login_or_bot,
+        needs_js=needs_js_hint,
+        missing_transcript=yt_missing_transcript,
+    )
 
     out: dict[str, Any] = {
         "ok": True,
@@ -572,13 +1020,11 @@ def scrape_url(
         "cache_hit": False,
         "url": final_url,
         "title": title,
-        "markdown": markdown,
-        "markdown_chars": len(markdown_full),
-        "truncated": truncated,
         "outline": outline,
         "links": links,
         "content_hash": compute_content_hash(markdown_full),
         "status_code": status_code,
+        "_full_markdown": markdown_full,
         **extra_meta,
     }
     if etag:
@@ -592,12 +1038,17 @@ def scrape_url(
     if needs_js_hint:
         out["js_render_hint"] = (
             "Page returned minimal static text (likely JS-rendered SPA). "
-            "Use arisu_cu_browser_action(action='navigate', url=...) + snapshot for full DOM."
+            "Use browser subagent or arisu_cu_browser_action(action='navigate') + snapshot."
         )
+    if failure_class:
+        out["failure_class"] = failure_class
+        out["recommended_next_lane"] = next_lane
+        out["hint"] = failure_hint
 
-    if not captcha_detected:
+    # Guard against cache poisoning: only write 15m cache for healthy extractions
+    if not captcha_detected and not failure_class:
         _cache_write(cache_key, out, cache_dir=cache_dir)
-    return out
+    return _finalize_sliced_response(out, offset=offset, max_chars=max_chars)
 
 
 def scrape_many(
@@ -605,6 +1056,8 @@ def scrape_many(
     *,
     timeout_s: float = LENS_DEFAULT_TIMEOUT_S,
     max_chars_each: int = 6000,
+    max_chars: int | None = None,
+    auto_spa_fallback: bool = False,
     cache_ttl_s: float = LENS_CACHE_TTL_S,
     cache_dir: Path | None = None,
 ) -> dict[str, Any]:
@@ -612,13 +1065,15 @@ def scrape_many(
     clean_urls = [_normalize_url(u) for u in urls if str(u or "").strip()][:LENS_MAX_BATCH_URLS]
     if not clean_urls:
         raise LensError("scrape_many requires at least one URL", code="LENS_INVALID_URL")
+    eff_max_chars = int(max_chars) if max_chars is not None else int(max_chars_each)
 
     def _run_one(target: str) -> dict[str, Any]:
         try:
             return scrape_url(
                 target,
                 timeout_s=timeout_s,
-                max_chars=max_chars_each,
+                max_chars=eff_max_chars,
+                auto_spa_fallback=auto_spa_fallback,
                 cache_ttl_s=cache_ttl_s,
                 cache_dir=cache_dir,
             )
@@ -643,6 +1098,7 @@ def map_site(
     url: str,
     *,
     query: str | None = None,
+    search_filter: str | None = None,
     limit: int = 50,
     timeout_s: float = LENS_DEFAULT_TIMEOUT_S,
 ) -> dict[str, Any]:
@@ -651,7 +1107,7 @@ def map_site(
     parsed = urllib.parse.urlparse(target_url)
     origin = f"{parsed.scheme}://{parsed.netloc}"
     eff_limit = min(max(int(limit), 1), 100)
-    filter_q = (query or "").strip().lower()
+    filter_q = (query if query is not None else (search_filter or "")).strip().lower()
 
     discovered: list[str] = []
     seen: set[str] = set()
@@ -797,15 +1253,3 @@ def search_web(
     }
     _cache_write(cache_key, out, cache_dir=cache_dir)
     return out
-
-
-__all__ = [
-    "LensError",
-    "extract_youtube_video_id",
-    "get_lens_cache_dir",
-    "html_to_markdown",
-    "map_site",
-    "scrape_many",
-    "scrape_url",
-    "search_web",
-]

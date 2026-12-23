@@ -1653,6 +1653,43 @@ def _run_browser_batch_steps(
     )
 
 
+def _parse_lens_scrape_options(value: str | None) -> dict[str, Any]:
+    """Parse lightweight `key=val` scrape directives from `value` without adding schema params."""
+    raw = str(value or "").strip()
+    if not raw or raw.lower() == "firecrawl":
+        return {}
+    opts: dict[str, Any] = {}
+    for token in raw.split(","):
+        part = token.strip()
+        if not part:
+            continue
+        if "=" not in part:
+            if part.lower() == "no_comments":
+                opts["include_comments"] = False
+                opts["max_comments"] = 0
+            continue
+        k, v = part.split("=", 1)
+        key = k.strip().lower()
+        val = v.strip()
+        if key in ("comments", "max_comments") and val.isdigit():
+            n = int(val)
+            opts["max_comments"] = n
+            opts["include_comments"] = n > 0
+        elif key == "offset" and val.isdigit():
+            opts["offset"] = int(val)
+        elif key == "max_chars" and val.isdigit():
+            opts["max_chars"] = int(val)
+        elif key in ("lang", "langs") and val:
+            langs = [
+                x.strip().lower()
+                for x in val.replace("|", "+").replace("/", "+").split("+")
+                if x.strip()
+            ]
+            if langs:
+                opts["preferred_langs"] = tuple(langs)
+    return opts
+
+
 @mcp.tool(
     name="arisu_cu_browser_action",
     description=(
@@ -1797,7 +1834,8 @@ def arisu_cu_browser_action(
                         )
                     ]
             else:
-                scraped = lens_engine.scrape_url(url, timeout_s=fc_timeout)
+                lens_opts = _parse_lens_scrape_options(value)
+                scraped = lens_engine.scrape_url(url, timeout_s=fc_timeout, **lens_opts)
             check_browser_target_denylist(scraped.get("title"), scraped.get("url"))
             out_scrape = {"action": "scrape", **scraped}
             _AUDIT.log(

@@ -210,7 +210,7 @@ class SqliteRunLedger:
                            started_at, finished_at, duration_ms
                     FROM runs
                     WHERE flow_id = ?
-                    ORDER BY started_at DESC
+                    ORDER BY started_at DESC, rowid DESC
                     LIMIT ?
                     """,
                     (flow_id, eff_limit),
@@ -221,7 +221,7 @@ class SqliteRunLedger:
                     SELECT run_id, flow_id, flow_name, status, dry_run,
                            started_at, finished_at, duration_ms
                     FROM runs
-                    ORDER BY started_at DESC
+                    ORDER BY started_at DESC, rowid DESC
                     LIMIT ?
                     """,
                     (eff_limit,),

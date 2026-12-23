@@ -47,6 +47,30 @@ _CAPTCHA_MARKERS: tuple[str, ...] = (
     "are you a robot",
 )
 
+_LOGIN_WALL_MARKERS: tuple[str, ...] = (
+    "sign in to continue",
+    "log in to continue",
+    "join linkedin",
+    "sign in to x",
+    "log in to twitter",
+    "create an account to read",
+    "member-only story",
+)
+
+_BOT_GATE_HOSTS: frozenset[str] = frozenset(
+    {
+        "reddit.com",
+        "www.reddit.com",
+        "old.reddit.com",
+        "x.com",
+        "twitter.com",
+        "www.linkedin.com",
+        "linkedin.com",
+        "www.instagram.com",
+        "instagram.com",
+    }
+)
+
 _LANG_CLASS_RE = re.compile(
     r"(?:language|lang|highlight-source)-([a-zA-Z0-9_+#.-]+)", re.IGNORECASE
 )
@@ -379,10 +403,17 @@ def extract_pdf_markdown(pdf_bytes: bytes, url: str, *, max_pages: int = 40) -> 
             title = Path_name_from_url(url)
         sections: list[str] = [f"# {title}"]
         pages_read = min(total_pages, max_pages)
+        extracted_chars = 0
         for idx in range(pages_read):
             page_text = (reader.pages[idx].extract_text() or "").strip()
             if page_text:
+                extracted_chars += len(page_text)
                 sections.append(f"## Page {idx + 1}\n{page_text}")
+        scanned = total_pages > 0 and extracted_chars < 50
+        if scanned:
+            sections.append(
+                "_(Scanned/image-only PDF detected: no selectable text layer found.)_"
+            )
         if total_pages > pages_read:
             sections.append(f"_({total_pages - pages_read} remaining pages omitted)_")
         md = "\n\n".join(sections)
@@ -392,6 +423,8 @@ def extract_pdf_markdown(pdf_bytes: bytes, url: str, *, max_pages: int = 40) -> 
             "markdown": md,
             "page_count": total_pages,
             "pages_extracted": pages_read,
+            "extracted_chars": extracted_chars,
+            "scanned_pdf_detected": scanned,
         }
     except Exception as exc:
         return {"ok": False, "code": "PDF_PARSE_ERROR", "error": f"Failed to parse PDF: {exc}"}
@@ -552,3 +585,469 @@ def parse_llms_txt_urls(text: str, base_url: str, limit: int = 50) -> list[str]:
             if len(urls) >= limit:
                 break
     return urls
+
+
+def extract_json_object_after(text: str, marker: str) -> dict[str, Any] | None:
+    """Safely decode the first balanced JSON object following `marker` via JSONDecoder."""
+    idx = (text or "").find(marker)
+    if idx < 0:
+        return None
+    brace = text.find("{", idx + len(marker))
+    if brace < 0:
+        return None
+    try:
+        obj, _end = json.JSONDecoder().raw_decode(text, brace)
+        return obj if isinstance(obj, dict) else None
+    except Exception:
+        return None
+
+
+def format_duration_hms(seconds: int | float | str | None) -> str:
+    """Format duration seconds into compact `M:SS` or `H:MM:SS`."""
+    try:
+        total = int(float(seconds or 0))
+    except (TypeError, ValueError):
+        return ""
+    if total <= 0:
+        return ""
+    hrs, rem = divmod(total, 3600)
+    mins, secs = divmod(rem, 60)
+    return f"{hrs}:{mins:02d}:{secs:02d}" if hrs else f"{mins}:{secs:02d}"
+
+
+def format_compact_int(value: int | str | None) -> str:
+    """Format integer counters with thousands separators."""
+    try:
+        return f"{int(str(value).replace(',', '').strip()):,}"
+    except (TypeError, ValueError):
+        return str(value or "").strip()
+
+
+def select_youtube_caption_track(
+    tracks: list[dict[str, Any]],
+    preferred_langs: tuple[str, ...] = ("en", "id"),
+) -> tuple[dict[str, Any] | None, list[str]]:
+    """Select the highest-quality caption track, preferring manual tracks over ASR."""
+    valid = [t for t in (tracks or []) if isinstance(t, dict) and t.get("baseUrl")]
+    langs: list[str] = []
+    for t in valid:
+        code = str(t.get("languageCode") or "").strip()
+        if code and code not in langs:
+            langs.append(code)
+    if not valid:
+        return None, langs
+
+    def _lang_match(track: dict[str, Any], lang: str) -> bool:
+        code = str(track.get("languageCode") or "").lower()
+        target = lang.lower()
+        return code == target or code.startswith(f"{target}-")
+
+    # 1. Manual (non-ASR) track in preferred_langs order
+    for lang in preferred_langs:
+        for t in valid:
+            if str(t.get("kind") or "").lower() != "asr" and _lang_match(t, lang):
+                return t, langs
+
+    # 2. Any manual (non-ASR) track (preserves native language on non-EN/ID videos)
+    for t in valid:
+        if str(t.get("kind") or "").lower() != "asr":
+            return t, langs
+
+    # 3. ASR track in preferred_langs order
+    for lang in preferred_langs:
+        for t in valid:
+            if _lang_match(t, lang):
+                return t, langs
+
+    return valid[0], langs
+
+
+def _find_first_continuation_token(obj: Any) -> str | None:
+    if isinstance(obj, dict):
+        cmd = obj.get("continuationCommand")
+        if isinstance(cmd, dict) and isinstance(cmd.get("token"), str) and cmd["token"]:
+            return cmd["token"]
+        for v in obj.values():
+            res = _find_first_continuation_token(v)
+            if res:
+                return res
+    elif isinstance(obj, list):
+        for item in obj:
+            res = _find_first_continuation_token(item)
+            if res:
+                return res
+    return None
+
+
+def extract_youtube_comment_continuation(next_json: dict[str, Any]) -> str | None:
+    """Locate the top-comments continuation token inside `/youtubei/v1/next` response."""
+
+    def _walk(obj: Any) -> str | None:
+        if isinstance(obj, dict):
+            if (
+                obj.get("sectionIdentifier") == "comment-item-section"
+                or obj.get("targetId") == "comments-section"
+            ):
+                tok = _find_first_continuation_token(obj)
+                if tok:
+                    return tok
+            for v in obj.values():
+                res = _walk(v)
+                if res:
+                    return res
+        elif isinstance(obj, list):
+            for item in obj:
+                res = _walk(item)
+                if res:
+                    return res
+        return None
+
+    return _walk(next_json)
+
+
+def parse_youtube_comments_batch(data: dict[str, Any]) -> tuple[list[dict[str, str]], str | None]:
+    """Parse YouTube comments (2026 `commentEntityPayload` + legacy `commentRenderer` fallback)."""
+    comments: list[dict[str, str]] = []
+    seen_ids: set[str] = set()
+
+    # 1. Modern 2025/2026 schema: frameworkUpdates.entityBatchUpdate.mutations
+    mutations = (
+        (data.get("frameworkUpdates") or {})
+        .get("entityBatchUpdate", {})
+        .get("mutations", [])
+    )
+    if isinstance(mutations, list):
+        for mut in mutations:
+            if not isinstance(mut, dict):
+                continue
+            payload = (mut.get("payload") or {}).get("commentEntityPayload")
+            if not isinstance(payload, dict):
+                continue
+            props = payload.get("properties") or {}
+            cid = str(props.get("commentId") or mut.get("entityKey") or "")
+            if cid and cid in seen_ids:
+                continue
+            content = props.get("content")
+            text = (
+                str(content.get("content") or "")
+                if isinstance(content, dict)
+                else str(content or "")
+            )
+            text = " ".join(text.split()).strip()
+            if not text:
+                continue
+            author_obj = payload.get("author") or {}
+            toolbar = payload.get("toolbar") or {}
+            author = str(author_obj.get("displayName") or "Unknown").strip()
+            likes = str(toolbar.get("likeCountNotliked") or "0").strip() or "0"
+            published = str(props.get("publishedTime") or "").strip()
+            if cid:
+                seen_ids.add(cid)
+            comments.append(
+                {
+                    "author": author,
+                    "likes": likes,
+                    "published": published,
+                    "text": text[:600],
+                }
+            )
+
+    # 2. Extract next continuation token + legacy commentRenderer fallback
+    next_token: str | None = None
+    actions = (
+        data.get("onResponseReceivedEndpoints")
+        or data.get("onResponseReceivedActionEndpoints")
+        or []
+    )
+    if isinstance(actions, list):
+        for act in actions:
+            if not isinstance(act, dict):
+                continue
+            items = (
+                (act.get("reloadContinuationItemsCommand") or {}).get("continuationItems")
+                or (act.get("appendContinuationItemsAction") or {}).get("continuationItems")
+                or []
+            )
+            if not isinstance(items, list):
+                continue
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                if "continuationItemRenderer" in item and not next_token:
+                    tok = _find_first_continuation_token(item["continuationItemRenderer"])
+                    if tok:
+                        next_token = tok
+                if not comments and "commentThreadRenderer" in item:
+                    cr = (
+                        (item.get("commentThreadRenderer") or {})
+                        .get("comment", {})
+                        .get("commentRenderer", {})
+                    )
+                    if isinstance(cr, dict):
+                        runs = (cr.get("contentText") or {}).get("runs") or []
+                        txt = " ".join(
+                            "".join(str(r.get("text") or "") for r in runs if isinstance(r, dict))
+                            .split()
+                        ).strip()
+                        if txt:
+                            author = str(
+                                (cr.get("authorText") or {}).get("simpleText") or "Unknown"
+                            ).strip()
+                            likes = str(
+                                (cr.get("voteCount") or {}).get("simpleText") or "0"
+                            ).strip()
+                            comments.append(
+                                {
+                                    "author": author,
+                                    "likes": likes,
+                                    "published": "",
+                                    "text": txt[:600],
+                                }
+                            )
+
+    return comments, next_token
+
+
+def parse_github_api_route(url: str) -> tuple[str, str, str | None]:
+    """Map GitHub Releases, Issue, or PR URLs to public `api.github.com` endpoints."""
+    parsed = urllib.parse.urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if host not in ("github.com", "www.github.com"):
+        return "none", "", None
+    parts = [p for p in parsed.path.strip("/").split("/") if p]
+    if len(parts) < 3:
+        return "none", "", None
+    owner, repo, section = parts[0], parts[1], parts[2]
+    if section == "releases":
+        if len(parts) == 3:
+            return (
+                "releases",
+                f"https://api.github.com/repos/{owner}/{repo}/releases?per_page=8",
+                None,
+            )
+        if len(parts) >= 5 and parts[3] == "tag":
+            tag = urllib.parse.quote(parts[4], safe="")
+            return (
+                "release_tag",
+                f"https://api.github.com/repos/{owner}/{repo}/releases/tags/{tag}",
+                None,
+            )
+    if section == "issues" and len(parts) == 4 and parts[3].isdigit():
+        num = parts[3]
+        return (
+            "issue",
+            f"https://api.github.com/repos/{owner}/{repo}/issues/{num}",
+            f"https://api.github.com/repos/{owner}/{repo}/issues/{num}/comments?per_page=20",
+        )
+    if section == "pull" and len(parts) == 4 and parts[3].isdigit():
+        num = parts[3]
+        return (
+            "pull",
+            f"https://api.github.com/repos/{owner}/{repo}/pulls/{num}",
+            f"https://api.github.com/repos/{owner}/{repo}/issues/{num}/comments?per_page=20",
+        )
+    return "none", "", None
+
+
+def format_github_api_markdown(
+    kind: str,
+    payload: Any,
+    comments: list[dict[str, Any]] | None = None,
+    source_url: str = "",
+) -> tuple[str, str]:
+    """Render GitHub public JSON API payload into clean, chrome-free GFM Markdown."""
+    if kind == "releases" and isinstance(payload, list):
+        repo_label = "/".join(urllib.parse.urlparse(source_url).path.strip("/").split("/")[:2])
+        title = f"Releases · {repo_label}" if repo_label else "GitHub Releases"
+        sections = [f"# {title}"]
+        if source_url:
+            sections.append(f"URL: {source_url}")
+        for rel in payload[:8]:
+            if not isinstance(rel, dict):
+                continue
+            tag = str(rel.get("tag_name") or rel.get("name") or "Release").strip()
+            name = str(rel.get("name") or tag).strip()
+            pub = str(rel.get("published_at") or "")[:10]
+            body = str(rel.get("body") or "").strip()[:2200]
+            header = f"## {name}" + (f" ({pub})" if pub else "")
+            sections.append(f"{header}\n\n{body}" if body else header)
+        return title, "\n\n".join(sections)
+
+    if kind == "release_tag" and isinstance(payload, dict):
+        tag = str(payload.get("tag_name") or payload.get("name") or "Release").strip()
+        name = str(payload.get("name") or tag).strip()
+        pub = str(payload.get("published_at") or "")[:10]
+        body = str(payload.get("body") or "").strip()
+        sections = [f"# {name}", f"- Tag: `{tag}`" + (f" | Published: {pub}" if pub else "")]
+        if source_url:
+            sections.append(f"- URL: {source_url}")
+        if body:
+            sections.append(f"## Release Notes\n\n{body}")
+        return name, "\n\n".join(sections)
+
+    if kind in ("issue", "pull") and isinstance(payload, dict):
+        num = payload.get("number")
+        raw_title = str(payload.get("title") or f"{kind.title()} #{num}").strip()
+        title = f"{raw_title} (#{num})" if num else raw_title
+        state = str(payload.get("state") or "").strip()
+        user = str((payload.get("user") or {}).get("login") or "").strip()
+        created = str(payload.get("created_at") or "")[:10]
+        meta = [f"Type: {kind}", f"State: {state}"]
+        if user:
+            meta.append(f"Author: @{user}")
+        if created:
+            meta.append(f"Created: {created}")
+        if kind == "pull":
+            meta.append(
+                f"Changes: +{payload.get('additions', 0)}/-{payload.get('deletions', 0)} "
+                f"({payload.get('changed_files', 0)} files)"
+            )
+        sections = [f"# {title}", "- " + " | ".join(meta)]
+        if source_url:
+            sections.append(f"- URL: {source_url}")
+        body = str(payload.get("body") or "").strip()
+        if body:
+            sections.append(f"## Description\n\n{body}")
+        if isinstance(comments, list) and comments:
+            c_lines: list[str] = []
+            for cm in comments[:20]:
+                if not isinstance(cm, dict):
+                    continue
+                c_user = str((cm.get("user") or {}).get("login") or "user")
+                c_date = str(cm.get("created_at") or "")[:10]
+                c_body = str(cm.get("body") or "").strip()[:1200]
+                if c_body:
+                    c_lines.append(f"### @{c_user} ({c_date})\n{c_body}")
+            if c_lines:
+                sections.append("## Comments\n\n" + "\n\n".join(c_lines))
+        return title, "\n\n".join(sections)
+
+    return "GitHub", json.dumps(payload, indent=2, ensure_ascii=False)
+
+
+def extract_hn_item_id(url: str) -> str | None:
+    """Extract numeric item ID from a Hacker News item URL."""
+    parsed = urllib.parse.urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if host != "news.ycombinator.com" or parsed.path.rstrip("/") != "/item":
+        return None
+    item_id = urllib.parse.parse_qs(parsed.query).get("id", [""])[0].strip()
+    return item_id if item_id.isdigit() else None
+
+
+def _strip_simple_html(raw: str) -> str:
+    txt = re.sub(r"<p\s*/?>", "\n", raw or "", flags=re.IGNORECASE)
+    txt = re.sub(r"<[^>]+>", "", txt)
+    return " ".join(html.unescape(txt).split()).strip()
+
+
+def format_hn_algolia_markdown(
+    item: dict[str, Any], *, max_comments: int = 25
+) -> tuple[str, str]:
+    """Format HN Algolia API JSON into structured Markdown with top comments."""
+    title = str(item.get("title") or f"Hacker News #{item.get('id', '')}").strip()
+    author = str(item.get("author") or "unknown").strip()
+    points = item.get("points")
+    ext_url = str(item.get("url") or "").strip()
+    story_text = _strip_simple_html(str(item.get("text") or ""))
+
+    meta_parts = [f"Author: {author}"]
+    if points is not None:
+        meta_parts.append(f"Points: {points}")
+    if ext_url:
+        meta_parts.append(f"Link: {ext_url}")
+    sections = [f"# {title}", "- " + " | ".join(meta_parts)]
+    if story_text:
+        sections.append(story_text)
+
+    flat_comments: list[str] = []
+
+    def _collect(children: list[Any], depth: int = 0) -> None:
+        for ch in children or []:
+            if len(flat_comments) >= max_comments:
+                return
+            if not isinstance(ch, dict):
+                continue
+            txt = _strip_simple_html(str(ch.get("text") or ""))
+            if txt:
+                c_author = str(ch.get("author") or "anon")
+                indent = "  " * min(depth, 2)
+                flat_comments.append(f"{indent}- **{c_author}**: {txt[:500]}")
+            if depth < 2 and ch.get("children"):
+                _collect(ch["children"], depth + 1)
+
+    _collect(item.get("children") or [])
+    if flat_comments:
+        sections.append("## Top Comments\n" + "\n".join(flat_comments))
+    return title, "\n\n".join(sections)
+
+
+def extract_arxiv_id(url: str) -> str | None:
+    """Extract ArXiv identifier from `arxiv.org/abs/<id>` URLs."""
+    parsed = urllib.parse.urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if host not in ("arxiv.org", "www.arxiv.org"):
+        return None
+    m = re.match(r"^/abs/([A-Za-z0-9._/-]+?)(?:\.pdf)?/?$", parsed.path)
+    return m.group(1) if m else None
+
+
+def detect_login_or_paywall(html_text: str, status_code: int, url: str) -> str | None:
+    """Identify bot-403 gates or login/paywall walls without attempting bypass."""
+    host = (urllib.parse.urlparse(url).hostname or "").lower()
+    low = (html_text or "")[:16000].lower()
+    if status_code in (401, 403, 429) and (host in _BOT_GATE_HOSTS or not html_text.strip()):
+        return "bot_403_blocked"
+    if status_code in (401, 403):
+        return "bot_403_blocked"
+    if len(low) < 25000 and any(m in low for m in _LOGIN_WALL_MARKERS):
+        return "login_wall"
+    return None
+
+
+def classify_lens_failure(
+    *,
+    captcha_detected: bool = False,
+    login_or_bot: str | None = None,
+    scanned_pdf: bool = False,
+    needs_js: bool = False,
+    missing_transcript: bool = False,
+) -> tuple[str | None, str | None, str | None]:
+    """Return `(failure_class, recommended_next_lane, hint)` for deterministic 1-hop fallback."""
+    if captcha_detected:
+        return (
+            "captcha_blocked",
+            "ask_human_captcha",
+            "CAPTCHA/anti-bot gate detected. Stop automated bypass and ask the user to verify.",
+        )
+    if login_or_bot == "login_wall":
+        return (
+            "login_wall",
+            "cdp_persistent_profile",
+            "Login or paywall detected. Use CDP persistent profile or ask the user to sign in.",
+        )
+    if login_or_bot == "bot_403_blocked":
+        return (
+            "bot_403_blocked",
+            "browser_subagent",
+            "Target blocked headless HTTP (403/429). Use browser subagent or search directly.",
+        )
+    if scanned_pdf:
+        return (
+            "scanned_pdf",
+            "browser_or_ocr",
+            "PDF has no selectable text layer (image scan). Inspect visually or run OCR.",
+        )
+    if missing_transcript:
+        return (
+            "transcript_unavailable",
+            "browser_subagent",
+            "YouTube captions unavailable via InnerTube. Use browser subagent if needed.",
+        )
+    if needs_js:
+        return (
+            "js_spa_required",
+            "browser_subagent",
+            "Static HTML returned minimal text (JS SPA). Use browser subagent or CDP navigate.",
+        )
+    return None, None, None

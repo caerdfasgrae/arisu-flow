@@ -40,6 +40,18 @@ async def lens_scrape(params: dict[str, Any], ctx: ConnectorContext) -> dict[str
     }
     if "cache_ttl_s" in params:
         kwargs["cache_ttl_s"] = float(params["cache_ttl_s"])
+    if "offset" in params:
+        kwargs["offset"] = int(params["offset"])
+    if "include_comments" in params:
+        kwargs["include_comments"] = bool(params["include_comments"])
+    if "max_comments" in params:
+        kwargs["max_comments"] = int(params["max_comments"])
+    if "preferred_langs" in params and params["preferred_langs"]:
+        langs = params["preferred_langs"]
+        if isinstance(langs, str):
+            kwargs["preferred_langs"] = tuple(x.strip() for x in langs.split(",") if x.strip())
+        elif isinstance(langs, list | tuple):
+            kwargs["preferred_langs"] = tuple(str(x).strip() for x in langs if str(x).strip())
     return await asyncio.to_thread(lens.scrape_url, url, **kwargs)
 
 
@@ -52,7 +64,7 @@ async def lens_scrape_many(params: dict[str, Any], ctx: ConnectorContext) -> dic
         lens.scrape_many,
         [str(u) for u in urls],
         timeout_s=float(params.get("timeout_s", 15.0)),
-        max_chars=int(params.get("max_chars", 6000)),
+        max_chars_each=int(params.get("max_chars", 6000)),
         auto_spa_fallback=bool(params.get("auto_spa_fallback", False)),
     )
 
@@ -62,11 +74,12 @@ async def lens_map(params: dict[str, Any], ctx: ConnectorContext) -> dict[str, A
     if not url:
         raise ValueError("arisu_lens.map requires non-empty 'url'")
     lens = _import_lens_engine()
+    query_val = str(params.get("query") or params.get("search_filter") or "") or None
     return await asyncio.to_thread(
         lens.map_site,
         url,
         limit=int(params.get("limit", 40)),
-        search_filter=str(params.get("search_filter") or ""),
+        query=query_val,
         timeout_s=float(params.get("timeout_s", 15.0)),
     )
 
